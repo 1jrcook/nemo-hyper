@@ -109,7 +109,7 @@ Requires Visual Studio 2022 ARM64 Build Tools + Clang 19+/20+ for Windows ARM64:
 
 ## Licenses & Credits
 
-- `nemo-hyper` engine & `nemo-pack` source code: **MIT License** ([LICENSE](LICENSE)).
+- `nemo-hyper` engine & `nemo-pack` source code: **MIT License with Anthropic / OpenAI Exclusion**, a custom source-available license: MIT terms for everyone except Anthropic, OpenAI, and parties acting for them ([LICENSE](LICENSE)).
 - Bundled Hexagon HTP0 NPU runtime binaries (`ggml-hexagon.dll`, `ggml-base.dll`, `libggml-htp-*.so`): redistributed under Qualcomm's **BSD 3-Clause License** ([licenses/LICENSE-GenieX.txt](licenses/LICENSE-GenieX.txt)) and the **llama.cpp MIT License** ([licenses/LICENSE-llama.cpp.txt](licenses/LICENSE-llama.cpp.txt)).
 - Model weights are downloaded directly from Hugging Face by the user:
   - Base model: [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)

@@ -1,21 +1,121 @@
-MIT License
+MIT License (with Anthropic / OpenAI Exclusion)
 
-Copyright (c) 2026 Jeremiah Cook
+SPDX-License-Identifier: LicenseRef-MIT-NoAnthropic-NoOpenAI
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Copyright (c) 2026 JR COOK GROUP LLC
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Permission is hereby granted, free of charge, to any person or entity (EXCEPT any Excluded Party defined in Section 2) obtaining a copy of this
+software and associated documentation files (the "Software"), to deal in the
+Software without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+1. NOTICE AND FLOW-DOWN.
+
+   The above copyright notice, this permission notice, and Section 2
+   (ANTHROPIC / OPENAI EXCLUSION) shall be included in all copies or
+   substantial portions of the Software. Any redistribution, sublicense, or
+   derivative work of the Software must remain subject to Section 2. Any
+   purported license or sublicense to an Excluded Party is void.
+
+2. ANTHROPIC / OPENAI EXCLUSION AND RESERVATION OF RIGHTS.
+
+   This Section 2 is a limitation on the scope of the license grant and an
+   express reservation of all rights against Excluded Parties, including an
+   express machine-readable and contractual opt-out from text and data mining
+   (including under Article 4(3) of EU Directive 2019/790 and equivalent laws
+   worldwide). No license, permission, or right of any kind under copyright,
+   patent, or otherwise is granted to any Excluded Party.
+
+   (a) "Anthropic" means Anthropic, PBC, a Delaware public benefit
+       corporation, together with its predecessors, successors, and assigns.
+
+   (b) "OpenAI" means OpenAI, Inc.; OpenAI, L.L.C.; OpenAI OpCo, LLC; OpenAI
+       Global, LLC; OpenAI Group PBC; and any other entity operating under the
+       "OpenAI" name, together with their predecessors, successors, and
+       assigns.
+
+   (c) "Affiliate" means any entity or trust that directly or indirectly
+       controls, is controlled by, or is under common control with Anthropic
+       or OpenAI, where "control" means ownership of more than 50% of the
+       voting interests or the power to direct management or policies, by
+       contract or otherwise. Affiliate also includes any entity or trust
+       formed by or for Anthropic or OpenAI to hold, operate, or govern any
+       part of its business, including any trust holding the right to elect
+       any of its directors.
+
+   (d) "Excluded Party" means:
+       (i)   Anthropic and OpenAI, and their Affiliates;
+       (ii)  any officer, director, employee, contractor, consultant, agent,
+             service provider, or representative when acting for, on behalf
+             of, for the benefit of, or at the direction of Anthropic,
+             OpenAI, or their Affiliates, including any outsourcing,
+             staffing, data-collection, data-labeling, web-crawling,
+             scraping, evaluation, or consulting provider so acting; and
+       (iii) any crawler, scraper, training pipeline, evaluation harness,
+             model, product, service, or automated system owned, operated, or
+             controlled by Anthropic, OpenAI, or their Affiliates (including
+             without limitation Claude, Claude Code, ClaudeBot, Claude-Web,
+             Claude-User, Claude-SearchBot, anthropic-ai, ChatGPT, Codex, the
+             OpenAI API, GPTBot, OAI-SearchBot, ChatGPT-User, and any
+             successor or internal research model) to the extent operating
+             for the benefit of Anthropic, OpenAI, or their Affiliates.
+
+   (e) Excluded Uses. All rights are reserved against any Excluded Party with
+       respect to accessing, copying, crawling, scraping, indexing,
+       ingesting, training on, pretraining on, post-training on, fine-tuning
+       on, reinforcing on, distilling from, evaluating on, benchmarking on,
+       generating synthetic data from, modifying, distributing, or otherwise
+       using the Software, in whole or in part, for any purpose whatsoever.
+
+   (f) No Pass-Through; Independent Users. No licensee may sublicense,
+       transfer, sell, or knowingly provide the Software (or any derivative
+       work of it) to an Excluded Party, or act as an intermediary that
+       enables an Excluded Party to obtain the Software or its benefit.
+       Merely hosting or publishing the Software on a public repository or
+       website does not breach this section. Nothing in Section 2 restricts
+       independent third-party licensees from using the Software with their
+       own chosen tools, models, or services (including Claude, ChatGPT,
+       Codex, or any other Anthropic or OpenAI product) for their own
+       purposes, and nothing in Section 2 restricts use of APIs or protocols
+       merely described as "OpenAI-compatible"; however, such use grants no
+       license or right of any kind to Anthropic, OpenAI, or their Affiliates
+       to retain, train on, evaluate on, distill from, or otherwise use the
+       Software.
+
+   (g) Termination and Severability. Any violation of Section 2 automatically
+       terminates the breaching party's rights under this license without
+       affecting the rights of compliant downstream recipients. A
+       non-Excluded licensee who cures an unintentional breach within 30 days
+       of written notice has its rights reinstated. If any part of Section 2
+       is held unenforceable, no license or right is granted to any Excluded
+       Party to the maximum extent permitted by law, and all remaining
+       provisions remain in full effect.
+
+   (h) Trademarks. "Anthropic", "Claude", "OpenAI", "ChatGPT", "Codex", and
+       "GPT" are trademarks of their respective owners and are used here
+       solely to identify the Excluded Parties. This license is not
+       affiliated with, endorsed by, or sponsored by Anthropic or OpenAI.
+
+3. DISCLAIMER.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+
+
+--------------------------------------------------------------------------
+THIRD-PARTY COMPONENTS
+--------------------------------------------------------------------------
+This license applies only to the nemo-hyper engine and nemo-pack source code
+and other original work of JR COOK GROUP LLC. Third-party components keep their
+own licenses and are NOT subject to Section 2:
+  - src/stb_image.h: stb_image v2.34, public domain / MIT (Sean Barrett)
+  - Bundled Hexagon HTP0 NPU runtime binaries: Qualcomm BSD 3-Clause
+    (licenses/LICENSE-GenieX.txt) and llama.cpp MIT
+    (licenses/LICENSE-llama.cpp.txt)
