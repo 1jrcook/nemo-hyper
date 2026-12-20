@@ -1,0 +1,15 @@
+build/
+dist/
+models/
+*.exe
+*.obj
+*.pdb
+*.nch
+*.nch2
+*.nchv
+*.nchctx
+*.safetensors
+*.gguf
+*.bin
+*.zip
+__pycache__/

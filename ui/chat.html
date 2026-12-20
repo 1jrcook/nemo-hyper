@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>nemo-hyper — Mistral 5 Nano (95B-A7B) Local Chat</title>
+<style>
+  :root {
+    --bg: #0c0e12;
+    --panel: #141820;
+    --panel-2: #1b212d;
+    --border: #273042;
+    --text: #e8edf5;
+    --muted: #8c98ad;
+    --accent: #ff7a2f;
+    --accent-2: #38bdf8;
+    --good: #34d399;
+    --warn: #fbbf24;
+    --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); transition: background .2s; }
+  .dot.ok { background: var(--good); box-shadow: 0 0 8px rgba(52,211,153,.55); }
+  .dot.err { background: var(--bad); }
+  .pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+  .pill {
+    padding: 4px 10px; border-radius: 999px; background: var(--panel-2);
+    border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill.ablit { border-color: rgba(255,122,47,.5); color: #ffb285; }
+  .pill.npu { border-color: rgba(52,211,153,.4); color: #86efac; }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  select, button, input[type="text"] {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 13px; outline: none;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button:hover { border-color: var(--accent-2); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #111; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { background: #3b171b; border-color: var(--bad); color: #fecaca; }
+  main {
+    flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column;
+    gap: 14px; max-width: 960px; width: 100%; margin: 0 auto;
+  }
+  .empty {
+    margin: auto; text-align: center; color: var(--muted); max-width: 560px;
+    padding: 28px; border: 1px dashed var(--border); border-radius: 16px;
+  }
+  .empty h2 { margin: 0 0 8px; color: var(--text); font-size: 18px; }
+  .msg {
+    display: flex; flex-direction: column; gap: 6px; padding: 14px 16px;
+    border-radius: 14px; border: 1px solid var(--border); line-height: 1.55;
+    font-size: 14.5px; white-space: pre-wrap; word-wrap: break-word;
+  }
+  .msg.user { background: #162032; border-color: #243857; align-self: flex-end; max-width: 82%; }
+  .msg.assistant { background: var(--panel); align-self: stretch; }
+  .msg-head {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 11.5px; color: var(--muted); margin-bottom: 2px;
+  }
+  .thumbs { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+  .thumbs img { max-height: 120px; border-radius: 8px; border: 1px solid var(--border); }
+  details.think {
+    background: #10141c; border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 12px; margin-bottom: 8px; font-size: 13px; color: #9aa7bd;
+  }
+  details.think summary { cursor: pointer; font-weight: 600; color: var(--accent-2); }
+  .content pre {
+    background: #090b0f; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; overflow-x: auto; font-size: 13px;
+  }
+  .content code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Cascadia Code", monospace;
+    background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 4px;
+  }
+  .content pre code { background: transparent; padding: 0; }
+  footer {
+    background: var(--panel); border-top: 1px solid var(--border); padding: 12px 18px;
+  }
+  .composer {
+    max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px;
+  }
+  .attach-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .attach-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; font-size: 12px;
+  }
+  .attach-chip img { height: 28px; border-radius: 4px; }
+  .row { display: flex; gap: 8px; align-items: flex-end; }
+  textarea {
+    flex: 1; min-height: 46px; max-height: 200px; resize: vertical;
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 12px; padding: 11px 14px; font: inherit; font-size: 14.5px; outline: none;
+  }
+  textarea:focus { border-color: var(--accent-2); }
+  .hint { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="dot" class="dot"></span>
+    <span>nemo-hyper</span>
+    <span style="color:var(--muted);font-weight:400;">Mistral 5 Nano · 95B-A7B</span>
+  </div>
+  <div class="pills">
+    <span id="pillMode" class="pill">Connecting…</span>
+    <span id="pillNpu" class="pill">NPU: —</span>
+    <span id="pillSpeed" class="pill">Speed: <strong>—</strong></span>
+  </div>
+  <div class="controls">
+    <label style="font-size:12px;color:var(--muted);">Endpoint
+      <input id="apiBase" type="text" value="http://127.0.0.1:8080" style="width:170px;margin-left:4px;">
+    </label>
+    <label style="font-size:12px;color:var(--muted);">Reasoning
+      <select id="effort" style="margin-left:4px;">
+        <option value="off">Off</option>
+        <option value="low">Low</option>
+        <option value="high" selected>High</option>
+        <option value="xhigh">Extra High</option>
+      </select>
+    </label>
+    <button id="btnClear" title="Clear conversation">Clear</button>
+  </div>
+</header>
+
+<main id="chat">
+  <div class="empty" id="emptyState">
+    <h2>Mistral 5 Nano (95B-A7B) on Snapdragon X2 Elite</h2>
+    <p>Direct C++20 ARM64 + Hexagon HTP0 NPU + NVMe engine. OpenAI-compatible API at <code>/v1/chat/completions</code>.</p>
+    <p style="font-size:12.5px;">Paste or attach an image anytime if Pixtral Vision (<code>.nchv</code>) is enabled.</p>
+  </div>
+</main>
+
+<footer>
+  <div class="composer">
+    <div id="attachBar" class="attach-bar"></div>
+    <div class="row">
+      <input id="fileInput" type="file" accept="image/*" multiple hidden>
+      <button id="btnImg" title="Attach image (Pixtral Vision)">+ Image</button>
+      <textarea id="prompt" placeholder="Message Mistral 5 Nano… (Enter to send, Shift+Enter for newline, Ctrl+V to paste image)"></textarea>
+      <button id="btnSend" class="primary">Send</button>
+      <button id="btnStop" class="danger" style="display:none;">Stop</button>
+    </div>
+    <div class="hint">
+      <span>OpenAI API: <code id="apiHint">http://127.0.0.1:8080/v1</code></span>
+      <span id="statusText">Checking server health…</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let history = [];
+let pendingImages = [];
+let aborter = null;
+
+function baseUrl() {
+  return $("apiBase").value.replace(/\/+$/, "");
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+}
+
+function renderMarkdown(text) {
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  return parts.map((part) => {
+    if (part.startsWith("```") && part.endsWith("```")) {
+      const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_+-]*\n/, "");
+      return "<pre><code>" + escapeHtml(inner) + "</code></pre>";
+    }
+    return escapeHtml(part)
+      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }).join("");
+}
+
+async function pollHealth() {
+  $("apiHint").textContent = baseUrl() + "/v1";
+  try {
+    const res = await fetch(baseUrl() + "/health");
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const h = await res.json();
+    $("dot").className = "dot ok";
+    const ablit = Boolean(h.ablit);
+    $("pillMode").textContent = ablit ? "Uncensored (--ablit)" : "Stock";
+    $("pillMode").className = "pill" + (ablit ? " ablit" : "");
+    const npu = h.npu || (h.npu_enabled ? "HTP0" : "CPU");
+    const hasVis = h.vision && h.vision !== "off";
+    $("pillNpu").textContent = "NPU: " + npu + (hasVis ? " · Vision" : "");
+    $("pillNpu").className = "pill" + (String(npu).toLowerCase() !== "off" && String(npu).toLowerCase() !== "cpu" ? " npu" : "");
+    $("statusText").textContent = "Ready · engine v" + (h.engine_rev || "3.5") + (h.ctx_size ? " · " + Math.round(h.ctx_size / 1024) + "K ctx" : "");
+  } catch (e) {
+    $("dot").className = "dot err";
+    $("pillMode").textContent = "Offline";
+    $("pillMode").className = "pill";
+    $("statusText").textContent = "Start nemo-hyper via Start-NemoHyper-*.cmd to connect";
+  }
+}
+
+function renderAttachments() {
+  const bar = $("attachBar");
+  bar.innerHTML = "";
+  pendingImages.forEach((url, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "attach-chip";
+    chip.innerHTML = `<img src="${url}"><span>Image ${idx + 1}</span>`;
+    const rm = document.createElement("button");
+    rm.textContent = "×";
+    rm.style.padding = "1px 6px";
+    rm.onclick = () => { pendingImages.splice(idx, 1); renderAttachments(); };
+    chip.appendChild(rm);
+    bar.appendChild(chip);
+  });
+}
+
+function addFiles(files) {
+  for (const f of files) {
+    if (!f.type.startsWith("image/")) continue;
+    const reader = new FileReader();
+    reader.onload = () => { pendingImages.push(reader.result); renderAttachments(); };
+    reader.readAsDataURL(f);
+  }
+}
+
+function appendMessage(role, text, images) {
+  const empty = $("emptyState");
+  if (empty) empty.remove();
+  const el = document.createElement("div");
+  el.className = "msg " + role;
+  const head = document.createElement("div");
+  head.className = "msg-head";
+  head.innerHTML = `<span>${role === "user" ? "You" : "Mistral 5 Nano"}</span><span class="meta"></span>`;
+  el.appendChild(head);
+  if (images && images.length) {
+    const th = document.createElement("div");
+    th.className = "thumbs";
+    images.forEach((u) => { const i = document.createElement("img"); i.src = u; th.appendChild(i); });
+    el.appendChild(th);
+  }
+  const think = document.createElement("details");
+  think.className = "think";
+  think.style.display = "none";
+  think.innerHTML = `<summary>Thinking…</summary><div class="think-body"></div>`;
+  el.appendChild(think);
+
+  const body = document.createElement("div");
+  body.className = "content";
+  body.innerHTML = role === "user" ? escapeHtml(text) : renderMarkdown(text);
+  el.appendChild(body);
+
+  $("chat").appendChild(el);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  return { el, meta: head.querySelector(".meta"), think, thinkBody: think.querySelector(".think-body"), body };
+}
+
+async function send() {
+  const text = $("prompt").value.trim();
+  if (!text && !pendingImages.length) return;
+  if (aborter) return;
+
+  const imgs = pendingImages.slice();
+  pendingImages = [];
+  renderAttachments();
+  $("prompt").value = "";
+
+  let userContent = text;
+  if (imgs.length) {
+    userContent = [];
+    imgs.forEach((url) => userContent.push({ type: "image_url", image_url: { url } }));
+    if (text) userContent.push({ type: "text", text });
+  }
+  history.push({ role: "user", content: userContent });
+  appendMessage("user", text, imgs);
+
+  const ui = appendMessage("assistant", "", []);
+  $("btnSend").style.display = "none";
+  $("btnStop").style.display = "inline-block";
+
+  aborter = new AbortController();
+  const t0 = performance.now();
+  let firstTokAt = 0;
+  let tokCount = 0;
+  let fullText = "";
+  let fullReason = "";
+
+  try {
+    const effort = $("effort").value;
+    const payload = {
+      model: "nemochonk-nano-95b",
+      messages: history,
+      stream: true,
+      temperature: 0.6,
+      reasoning_effort: effort,
+      max_tokens: 4096
+    };
+    const res = await fetch(baseUrl() + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: aborter.signal
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status + ": " + await res.text());
+
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        let obj;
+        try { obj = JSON.parse(data); } catch { continue; }
+        const delta = obj.choices && obj.choices[0] && obj.choices[0].delta;
+        if (delta) {
+          if (delta.reasoning_content) {
+            if (!firstTokAt) firstTokAt = performance.now();
+            tokCount++;
+            fullReason += delta.reasoning_content;
+            ui.think.style.display = "block";
+            ui.thinkBody.textContent = fullReason;
+          }
+          if (delta.content) {
+            if (!firstTokAt) firstTokAt = performance.now();
+            tokCount++;
+            fullText += delta.content;
+            ui.body.innerHTML = renderMarkdown(fullText);
+          }
+        }
+        if (obj.timings && obj.timings.predicted_per_second) {
+          const tps = Number(obj.timings.predicted_per_second).toFixed(1);
+          const ptps = obj.timings.prompt_per_second ? Number(obj.timings.prompt_per_second).toFixed(1) : null;
+          $("pillSpeed").innerHTML = `Speed: <strong>${tps} t/s</strong>` + (ptps ? ` · prefill ${ptps} t/s` : "");
+          ui.meta.textContent = `${tps} t/s` + (ptps ? ` · prefill ${ptps} t/s` : "");
+        } else if (firstTokAt && tokCount > 2) {
+          const dt = Math.max(0.05, (performance.now() - firstTokAt) / 1000);
+          const est = (tokCount / dt).toFixed(1);
+          $("pillSpeed").innerHTML = `Speed: <strong>~${est} t/s</strong>`;
+          ui.meta.textContent = `~${est} t/s`;
+        }
+        $("chat").scrollTop = $("chat").scrollHeight;
+      }
+    }
+    if (fullReason) ui.think.querySelector("summary").textContent = "Reasoning (" + fullReason.length + " chars)";
+    history.push({ role: "assistant", content: fullText });
+  } catch (e) {
+    if (e.name !== "AbortError") {
+      ui.body.innerHTML = `<span style="color:var(--bad)">Error: ${escapeHtml(String(e.message || e))}</span>`;
+    } else {
+      ui.meta.textContent = "Stopped";
+      if (fullText) history.push({ role: "assistant", content: fullText });
+    }
+  } finally {
+    aborter = null;
+    $("btnSend").style.display = "inline-block";
+    $("btnStop").style.display = "none";
+  }
+}
+
+$("btnSend").onclick = send;
+$("btnStop").onclick = () => { if (aborter) aborter.abort(); };
+$("btnClear").onclick = () => {
+  if (aborter) aborter.abort();
+  history = [];
+  $("chat").innerHTML = `<div class="empty" id="emptyState"><h2>Conversation cleared</h2><p>Send a message to start a fresh turn.</p></div>`;
+};
+$("btnImg").onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
+$("prompt").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+$("prompt").addEventListener("paste", (e) => {
+  const items = e.clipboardData && e.clipboardData.items;
+  if (!items) return;
+  const files = [];
+  for (const it of items) if (it.kind === "file") files.push(it.getAsFile());
+  if (files.length) addFiles(files);
+});
+$("apiBase").addEventListener("change", pollHealth);
+
+pollHealth();
+setInterval(pollHealth, 4000);
+</script>
+</body>
+</html>
