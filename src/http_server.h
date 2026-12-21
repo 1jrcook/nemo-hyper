@@ -2531,7 +2531,7 @@ private:
                 "\",\"slots\":" + std::to_string(eng.cfg.max_slots) +
                 ",\"slots_active\":" + std::to_string(eng.active_slot_count()) +
                 ",\"parked\":" + std::string(eng.is_parked() ? "true" : "false") +
-                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"3.5\"}";
+                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"3.6\"}";
             net_send_json(cs, 200, body_j);
             return;
         }
