@@ -66,7 +66,7 @@ public:
     size_t max_bytes       = 512ULL * 1024 * 1024;  // 512 MB unique RAM cap (leaves maximum RAM for hot MoE experts!)
     size_t min_free_bytes  = 1536ULL * 1024 * 1024; // System free-RAM safety floor
     int    max_entries     = 16;
-    size_t disk_min_tokens = 2048;                  // Persist >=2K semantic anchors & >=32K checkpoints to NVMe
+    size_t disk_min_tokens = 1024;                  // Persist >=1K semantic anchors & >=32K checkpoints to NVMe
     size_t disk_stride_tok = 8192;                  // Minimum new tokens between proactive NVMe checkpoints of the same chat!
 
     void clear() {
@@ -76,7 +76,7 @@ public:
     }
 
     // Configure persistent NVMe `.nchctx` disk context cache (scans existing files on startup!)
-    bool configure_disk_cache(const std::string& dir, double max_disk_gb = 12.0, size_t min_tokens = 2048) {
+    bool configure_disk_cache(const std::string& dir, double max_disk_gb = 12.0, size_t min_tokens = 1024) {
         std::lock_guard<std::mutex> lk(mu_);
         disk_dir_ = dir;
         disk_max_bytes_ = (uint64_t)(std::max(0.1, max_disk_gb) * 1e9);

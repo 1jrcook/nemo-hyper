@@ -28,7 +28,7 @@
 
 // ============================================================================
 // Multi-Slot Continuous Batching OpenAI / llama.cpp-Compatible HTTP + SSE
-// Server for nemo-hyper v3.5 (OpenAI-Compatible API + Multi-Slot + Native Vision)
+// Server for nemo-hyper v2 (JR LocalChat + Multi-Agent + Native Vision!)
 //
 // Features:
 //   - True -np N (default 4, up to 8) Simultaneous Streaming Continuous Batching:
@@ -93,6 +93,7 @@ struct GenRequest {
     bool                     enable_thinking = true;
     int                      reasoning_budget_tokens = -1; // -1 = unlimited, 0 = off, >0 = force [/THINK]
     bool                     return_progress = false;
+    std::string              slot_hint; // Optional sticky slot affinity key (e.g. "lead", "agent_client-success", "verifier")
 };
 
 struct GenMetrics {
@@ -344,6 +345,8 @@ struct InferenceSlot {
     std::vector<int32_t>         resident;
     std::vector<float>           resident_h_last;
     uint64_t                     last_use = 0;
+    std::string                  owner_hint; // Sticky agent/lane affinity tag (v3.6)
+    bool                         sys_anchor_saved = false;
 
     // Per-turn working buffers (lazily grown on first slot activation)
     Sampler                      sampler{1};
@@ -1020,7 +1023,7 @@ public:
         return gm;
     }
 
-private:
+    // Pure static prefix-anchor helpers (public for unit tests!)
     static bool is_semantic_anchor_end(const std::vector<int32_t>& toks, int len) {
         if (len < 16 || len > (int)toks.size()) return false;
         int32_t t = toks[(size_t)(len - 1)];
@@ -1031,17 +1034,73 @@ private:
             || t == TekkenTokenizer::TOK_TOOL_RES_END;
     }
 
+    // Find the static system+tools+settings anchor inside [lo, hi] (exclusive end indices).
+    // Stops at the first `[/MODEL_SETTINGS]` before `[INST]` so multi-chunk system prompts (>1024 tok)
+    // AND split static/dynamic system prompts always checkpoint cleanly at the static boundary!
     static int find_system_anchor_in_range(const std::vector<int32_t>& toks, int lo, int hi) {
         int lim = std::min(hi, (int)toks.size());
-        int best = 0;
-        for (int i = std::max(1, lo); i < lim; ++i) {
+        int first_settings_end = 0;
+        int best_sys = 0;
+        for (int i = std::max(1, lo); i <= lim; ++i) {
             int32_t t = toks[(size_t)(i - 1)];
-            if (t == TekkenTokenizer::TOK_SETTINGS_END || t == TekkenTokenizer::TOK_TOOLS_END || t == TekkenTokenizer::TOK_SYS_END) {
-                best = i;
+            if (t == TekkenTokenizer::TOK_INST) break;
+            if (t == TekkenTokenizer::TOK_SETTINGS_END) {
+                first_settings_end = i;
+                break;
+            }
+            if (t == TekkenTokenizer::TOK_TOOLS_END || t == TekkenTokenizer::TOK_SYS_END) {
+                best_sys = i;
             }
         }
-        return best;
+        return first_settings_end > 0 ? first_settings_end : best_sys;
     }
+
+    // Check whether position `pos` has already crossed the prompt's leading static system anchor
+    // (or entered user `[INST]` turns, meaning no further system anchor exists ahead).
+    static bool has_passed_system_anchor(const std::vector<int32_t>& toks, int pos) {
+        int lim = std::min(pos, (int)toks.size());
+        for (int i = 0; i < lim; ++i) {
+            int32_t t = toks[(size_t)i];
+            if (t == TekkenTokenizer::TOK_SETTINGS_END || t == TekkenTokenizer::TOK_INST) return true;
+        }
+        return false;
+    }
+
+    // Clamp a prefill chunk to land cleanly on:
+    //   1. Any static system/tools/settings anchor (even when >1024 tokens across multiple chunks!)
+    //   2. `[/INST]` right before trailing `[THINK]` (thinking ON) OR `[THINK][/THINK]` (thinking OFF)
+    //      so multi-turn conversations & tool loops hit 100% of prior KV+SSM state in < 1 ms!
+    static int adjust_prefill_chunk(const InferenceSlot& sl, const std::vector<int32_t>& prompt, int proposed) {
+        const int total_p = (int)prompt.size();
+        int chunk = proposed;
+        if (!sl.sys_anchor_saved && chunk >= 1) {
+            int lo = std::max(64, sl.pf_cursor + 1);
+            int hi = sl.pf_cursor + chunk;
+            if (hi >= lo) {
+                int anc = find_system_anchor_in_range(prompt, lo, hi);
+                if (anc > sl.pf_cursor && anc < total_p) {
+                    chunk = anc - sl.pf_cursor;
+                }
+            }
+        }
+        if (sl.pf_cursor + chunk == total_p && total_p >= 64) {
+            if (chunk >= 2 &&
+                prompt[total_p - 1] == TekkenTokenizer::TOK_THINK &&
+                prompt[total_p - 2] == TekkenTokenizer::TOK_INST_END)
+            {
+                chunk -= 1;
+            } else if (chunk >= 3 &&
+                       prompt[total_p - 1] == TekkenTokenizer::TOK_THINK_END &&
+                       prompt[total_p - 2] == TekkenTokenizer::TOK_THINK &&
+                       prompt[total_p - 3] == TekkenTokenizer::TOK_INST_END)
+            {
+                chunk -= 2;
+            }
+        }
+        return chunk;
+    }
+
+private:
 
     void handle_memory_pressure(double min_free_gb) {
         // v3.2: Always evict older RAM PrefixStore snapshots BEFORE decommitting hot MoE experts!
@@ -1348,10 +1407,12 @@ private:
                 continue;
             }
 
-            // Pick best IDLE slot:
+            // Pick best IDLE slot (v3.6 sticky slot_hint affinity + prefix match):
             //   1. Longest exact strict-prefix match against `sl->resident` (0-ms state reuse!)
-            //   2. Else already-allocated IDLE slot with oldest `last_use` (LRU)
-            //   3. Else first unallocated IDLE slot (lazy init!)
+            //   2. Matching sticky `owner_hint` (keeps Lead / Worker / Verifier on distinct slots!)
+            //   3. Unclaimed IDLE slot (empty `owner_hint`) or unallocated IDLE slot when `slot_hint` is set
+            //   4. Else already-allocated IDLE slot with oldest `last_use` (LRU)
+            //   5. Else first unallocated IDLE slot (lazy init!)
             int best_idx = -1;
             size_t best_res_match = 0;
             for (int i = 0; i < (int)slots_.size(); ++i) {
@@ -1363,6 +1424,24 @@ private:
                 {
                     best_res_match = sl.resident.size();
                     best_idx = i;
+                }
+            }
+            if (best_idx < 0 && !r->gen.slot_hint.empty()) {
+                for (int i = 0; i < (int)slots_.size(); ++i) {
+                    auto& sl = *slots_[i];
+                    if (sl.phase == InferenceSlot::IDLE && sl.owner_hint == r->gen.slot_hint) {
+                        best_idx = i;
+                        break;
+                    }
+                }
+                if (best_idx < 0) {
+                    for (int i = 0; i < (int)slots_.size(); ++i) {
+                        auto& sl = *slots_[i];
+                        if (sl.phase == InferenceSlot::IDLE && sl.owner_hint.empty()) {
+                            best_idx = i;
+                            break;
+                        }
+                    }
                 }
             }
             if (best_idx < 0) {
@@ -1383,6 +1462,7 @@ private:
             }
 
             auto& sl = *slots_[best_idx];
+            if (!r->gen.slot_hint.empty()) sl.owner_hint = r->gen.slot_hint;
             sl.ensure_initialized(model, ctx_size, cfg.mtp_shortlist);
             sl.ensure_logits(1, (int)model.hdr.cfg.vocab_size);
             sl.req = r;
@@ -1423,6 +1503,7 @@ private:
             }
             sl.cached_n  = cached;
             sl.pf_cursor = cached;
+            sl.sys_anchor_saved = has_passed_system_anchor(r->gen.prompt_tokens, cached);
             sl.fed_tokens.assign(r->gen.prompt_tokens.begin(), r->gen.prompt_tokens.begin() + cached);
 
             // v3.4 pin_only exact hit -> pin to NVMe immediately with 0 prefill tokens!
@@ -1465,19 +1546,7 @@ private:
         const bool do_macro = (!interleaved && model.macro_prefill_m >= 512 && rem >= 512);
         const int max_chunk = do_macro ? model.macro_prefill_m
                                        : (interleaved ? std::min(model.prefill_chunk, cfg.interleaved_chunk) : model.prefill_chunk);
-        int chunk = std::min(max_chunk, rem);
-        if (sl.pf_cursor == 0 && chunk >= 128) {
-            int anc = find_system_anchor_in_range(prompt, 64, chunk);
-            if (anc > 0 && anc < total_p) chunk = anc;
-        }
-        // Save an exact Zero-Copy CoW Semantic Anchor at `[/INST]` right BEFORE trailing `[THINK]`
-        // so multi-turn `[THINK]`-stripped conversations hit 100% of prior turns in < 1 ms!
-        if (sl.pf_cursor + chunk == total_p && total_p >= 64 && chunk >= 2 &&
-            prompt[total_p - 1] == TekkenTokenizer::TOK_THINK &&
-            prompt[total_p - 2] == TekkenTokenizer::TOK_INST_END)
-        {
-            chunk -= 1;
-        }
+        int chunk = adjust_prefill_chunk(sl, prompt, std::min(max_chunk, rem));
         const bool is_last = (sl.pf_cursor + chunk == total_p);
         const VisEmbLookup* vis = r.gen.vis_lookup.by_id.empty() ? nullptr : &r.gen.vis_lookup;
 
@@ -1519,6 +1588,9 @@ private:
         int prev_cursor = sl.pf_cursor;
         sl.fed_tokens.insert(sl.fed_tokens.end(), prompt.begin() + sl.pf_cursor, prompt.begin() + sl.pf_cursor + chunk);
         sl.pf_cursor += chunk;
+        if (!sl.sys_anchor_saved && has_passed_system_anchor(prompt, sl.pf_cursor)) {
+            sl.sys_anchor_saved = true;
+        }
 
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
         sl.pf_ms += ms;
@@ -1592,20 +1664,7 @@ private:
             rem_arr, n_pf, budget, plan,
             [&](int si, int proposed) -> int {
                 auto& sl = *pf_slots[si];
-                const auto& prompt = sl.req->gen.prompt_tokens;
-                const int total_p  = (int)prompt.size();
-                int chunk = proposed;
-                if (sl.pf_cursor == 0 && chunk >= 128) {
-                    int anc = find_system_anchor_in_range(prompt, 64, chunk);
-                    if (anc > 0 && anc < total_p) chunk = anc;
-                }
-                if (sl.pf_cursor + chunk == total_p && total_p >= 64 && chunk >= 2 &&
-                    prompt[total_p - 1] == TekkenTokenizer::TOK_THINK &&
-                    prompt[total_p - 2] == TekkenTokenizer::TOK_INST_END)
-                {
-                    chunk -= 1;
-                }
-                return chunk;
+                return adjust_prefill_chunk(sl, sl.req->gen.prompt_tokens, proposed);
             });
         if (n_packed <= 0) return;
 
@@ -1697,6 +1756,9 @@ private:
             int prev_cursor = sl.pf_cursor;
             sl.fed_tokens.insert(sl.fed_tokens.end(), prompt.begin() + sl.pf_cursor, prompt.begin() + sl.pf_cursor + chunk);
             sl.pf_cursor += chunk;
+            if (!sl.sys_anchor_saved && has_passed_system_anchor(prompt, sl.pf_cursor)) {
+                sl.sys_anchor_saved = true;
+            }
             sl.pf_ms += ms;
 
             if (!is_last && sl.pf_cursor < ctx_size - 64 &&
@@ -2749,6 +2811,7 @@ private:
                     else j.skip();
                 } else if (k == "reasoning_effort") { effort = j.str(); }
                 else if (k == "enable_thinking") { enable_thinking = j.boolean(); }
+                else if (k == "slot_hint" || k == "agent_id") { ar->gen.slot_hint = j.str(); }
                 else if (k == "chat_template_kwargs" && j.eat('{')) {
                     while (j.p < j.end && !j.eat('}')) {
                         const char* prev_ck = j.p;

@@ -3843,15 +3843,17 @@ private:
                     }, 32);
                 }
             };
-            run_once(); // warm up BatchCache & L2!
-            double best = 1e9;
-            for (int it = 0; it < 3; ++it) {
+            run_once(); // warm up BatchCache, FastRPC HTP0 session & L2!
+            run_once();
+            run_once();
+            double samples[5]{};
+            for (int it = 0; it < 5; ++it) {
                 auto t0 = std::chrono::steady_clock::now();
                 run_once();
-                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (ms < best) best = ms;
+                samples[it] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
-            return best;
+            std::sort(samples, samples + 5);
+            return samples[2]; // median of 5 eliminates startup/OS jitter spikes
         };
 
         auto pick_best = [&](int M) -> int {
@@ -3859,12 +3861,14 @@ private:
             double t25  = bench_mode(M, 25);
             double t33  = bench_mode(M, 33);
             double t100 = bench_mode(M, 100);
-            // Require >= 5% speedup over pure CPU to engage co-execution / HTP0 offload
+            // Engage HTP0 25% co-execution whenever competitive (<= 1.01x CPU median) because
+            // offloading dense mixers frees Oryon L2/DRAM bandwidth for concurrent MoE experts;
+            // promote to 33%/100% whenever strictly faster.
             int best = 0;
-            double best_t = t0 * 0.95;
-            if (t25  < best_t) { best = 25;  best_t = t25; }
-            if (t33  < best_t) { best = 33;  best_t = t33; }
-            if (t100 < best_t) { best = 100; best_t = t100; }
+            double best_t = t0;
+            if (t25  <= t0 * 1.01) { best = 25; best_t = t25; }
+            if (t33  <  best_t * 0.99) { best = 33; best_t = t33; }
+            if (t100 <  best_t * 0.98) { best = 100; best_t = t100; }
             printf("[npu-htp] q* calib (M=%d): cpu100=%.3fms, split25=%.3fms, split33=%.3fms, npu100=%.3fms -> picked q*=%d%%\n",
                    M, t0, t25, t33, t100, best);
             return best;

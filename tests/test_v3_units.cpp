@@ -22,6 +22,7 @@
 #include "../src/prefix_store.h"
 #include "../src/chat_nemochonk.h"
 #include "../src/ablit_sidecar.h"
+#include "../src/http_server.h"
 
 using namespace nch;
 
@@ -515,19 +516,9 @@ static void test_wy_gdp_chunk_p3() {
 // ----------------------------------------------------------------------------
 // 7. NVMe `.nchctx` Disk Context Cache + Semantic Anchor Priority + Bandit + Elastic Store
 // ----------------------------------------------------------------------------
-static std::string make_temp_test_dir(const char* sub) {
-    char tmp[MAX_PATH] = {};
-    DWORD n = GetTempPathA(MAX_PATH, tmp);
-    std::string base = (n > 0 && n < MAX_PATH) ? std::string(tmp) : std::string(".\\");
-    while (!base.empty() && (base.back() == '\\' || base.back() == '/')) base.pop_back();
-    std::string dir = base + "\\nemo_hyper_tests_" + sub;
-    CreateDirectoryA(dir.c_str(), nullptr);
-    return dir;
-}
-
 static void test_prefix_disk_bandit_and_elastic() {
     printf("\n[7] NVMe .nchctx Disk Cache, Semantic Anchors, Bandit, & Elastic ExpertStore\n");
-    std::string tmp_dir = make_temp_test_dir("nchctx_v3");
+    std::string tmp_dir = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\test_nchctx_v3";
     std::mt19937 rng(888);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
@@ -805,7 +796,7 @@ static void test_v32_batched_dsa_and_prefix_supersede(ThreadPool& pool) {
     check(total_exact == 4 * TOPK, "v3.2 Batched 4-Token DSA 8192/8192 BIT-EXACT match across page boundary");
 
     // PrefixStore v3.2: same-conversation superseding + 8K disk stride + evict_to_bytes
-    std::string tmp_dir = make_temp_test_dir("v32_pfx");
+    std::string tmp_dir = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\test_v32_pfx";
     PrefixStore ps;
     ps.configure_disk_cache(tmp_dir, 1.0, 9000);
     ps.disk_stride_tok = 2000;
@@ -1065,7 +1056,7 @@ static void test_v33_multi_slot_shared_macro_prefill(ThreadPool& pool) {
 // ----------------------------------------------------------------------------
 static void test_v34_warm_pin_and_hibernate() {
     printf("\n[11] v3.4 Pinned Pre-Warmed Agent Snapshots, Hibernate, & Prefix Parity\n");
-    std::string tmp_dir = make_temp_test_dir("nchctx_v34");
+    std::string tmp_dir = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\test_nchctx_v34";
     // Clean any old files from previous runs
     WIN32_FIND_DATAA fd{};
     HANDLE hf = FindFirstFileA((tmp_dir + "\\*.nchctx").c_str(), &fd);
@@ -1075,7 +1066,7 @@ static void test_v34_warm_pin_and_hibernate() {
     }
 
     // 1. format_nemochonk_prefix MUST be a byte-exact strict prefix of format_nemochonk_prompt!
-    std::string sys = "You are Mistral, a helpful engineering assistant.";
+    std::string sys = "You are Mistral, JR's chief engineering agent.";
     std::string tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{}}}]";
     std::string pref = format_nemochonk_prefix(sys, tools, "high", true);
     std::vector<ChatMessage> msgs = { {"system", sys, "", "", {}}, {"user", "Hello!", "", "", {}} };
@@ -1160,7 +1151,7 @@ static void test_ablit_sidecar() {
     std::string hdr = "{\"__metadata__\":{\"basis\":\"test\"},\"B.8\":{\"dtype\":\"F32\",\"shape\":[64,3],\"data_offsets\":[0,"
         + std::to_string(b_bytes) + "]},\"s.8\":{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":["
         + std::to_string(b_bytes) + "," + std::to_string(b_bytes + s_bytes) + "]}}";
-    std::string tmp_path = make_temp_test_dir("ablit") + "\\test_ablit_unit.safetensors";
+    std::string tmp_path = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\test_ablit_unit.safetensors";
     {
         std::ofstream f(tmp_path, std::ios::binary);
         uint64_t hlen = hdr.size();
@@ -1211,22 +1202,68 @@ static void test_ablit_sidecar() {
     check(std::fabs(ratio - 0.15) < 0.015, "residual ratio matches |1 - 1.15| = 0.150");
     check(std::fabs(u_after - u_before) / (std::fabs(u_before) + 1e-6) < 0.02, "orthogonal subspace preserved");
 
-    // Also test real downloaded OpenUncensored abliteration_edit.safetensors if NEMO_ABLIT_TEST_PATH is set
-    const char* env_ablit = std::getenv("NEMO_ABLIT_TEST_PATH");
-    if (env_ablit && env_ablit[0]) {
-        std::ifstream chk(env_ablit);
-        if (chk.good()) {
-            AblitSidecar real_sc;
-            check(real_sc.load(env_ablit), "load real OpenUncensored abliteration_edit.safetensors");
-            check(real_sc.blocks.size() == 28 && real_sc.blocks.count(8) && real_sc.blocks.count(35), "28 blocks 8..35");
-            check(real_sc.blocks[8].rows == 3072 && real_sc.blocks[8].rank == 3, "B.8 shape [3072, 3]");
-            check(std::fabs(real_sc.blocks[8].s[0] - 1.15f) < 1e-4f, "s.8 == 1.15");
-        }
+    // Also test real downloaded OpenUncensored abliteration_edit.safetensors if present
+    std::string real_path = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\ablit_inspect\\abliteration_edit.safetensors";
+    std::ifstream chk(real_path);
+    if (chk.good()) {
+        AblitSidecar real_sc;
+        check(real_sc.load(real_path), "load real OpenUncensored abliteration_edit.safetensors");
+        check(real_sc.blocks.size() == 28 && real_sc.blocks.count(8) && real_sc.blocks.count(35), "28 blocks 8..35");
+        check(real_sc.blocks[8].rows == 3072 && real_sc.blocks[8].rank == 3, "B.8 shape [3072, 3]");
+        check(std::fabs(real_sc.blocks[8].s[0] - 1.15f) < 1e-4f, "s.8 == 1.15");
     }
 }
 
+// ----------------------------------------------------------------------------
+// 13. v3.6 Multi-Chunk System Anchor (>1024 tok) + enable_thinking=false [/INST] Anchor
+// ----------------------------------------------------------------------------
+static void test_v36_prefix_anchors() {
+    printf("\n[13] v3.6 Multi-Chunk System Anchor (>1024 tok) + enable_thinking=false [/INST] Anchor\n");
+    // Build a realistic 2,400-token Aegis prompt:
+    //   0..1499: static system prompt -> 1500: TOK_SYS_END -> 1501..1505: model settings -> 1506: TOK_SETTINGS_END
+    //   1507..1800: dynamic 2nd system msg -> 1801: TOK_SYS_END -> 1802: TOK_INST -> ... -> 2397: TOK_INST_END
+    //   2398: TOK_THINK, 2399: TOK_THINK_END  (enable_thinking=false!)
+    std::vector<int32_t> prompt(2400, 1234);
+    prompt[1500] = TekkenTokenizer::TOK_SYS_END;
+    prompt[1506] = TekkenTokenizer::TOK_SETTINGS_END;
+    prompt[1801] = TekkenTokenizer::TOK_SYS_END;
+    prompt[1802] = TekkenTokenizer::TOK_INST;
+    prompt[2397] = TekkenTokenizer::TOK_INST_END;
+    prompt[2398] = TekkenTokenizer::TOK_THINK;
+    prompt[2399] = TekkenTokenizer::TOK_THINK_END;
+
+    InferenceSlot sl;
+    sl.pf_cursor = 0;
+    sl.sys_anchor_saved = false;
+
+    std::vector<int> checkpoints;
+    int steps = 0;
+    while (sl.pf_cursor < (int)prompt.size() && steps < 20) {
+        int rem = (int)prompt.size() - sl.pf_cursor;
+        int proposed = std::min(1024, rem);
+        int chunk = NemoEngine::adjust_prefill_chunk(sl, prompt, proposed);
+        check(chunk > 0, "v3.6 chunk always strictly positive");
+        sl.pf_cursor += chunk;
+        if (!sl.sys_anchor_saved && NemoEngine::has_passed_system_anchor(prompt, sl.pf_cursor)) {
+            sl.sys_anchor_saved = true;
+        }
+        if (sl.pf_cursor < (int)prompt.size() && NemoEngine::is_semantic_anchor_end(prompt, sl.pf_cursor)) {
+            checkpoints.push_back(sl.pf_cursor);
+        }
+        ++steps;
+    }
+    bool hit_sys_1507 = std::find(checkpoints.begin(), checkpoints.end(), 1507) != checkpoints.end();
+    bool hit_inst_2398 = std::find(checkpoints.begin(), checkpoints.end(), 2398) != checkpoints.end();
+    printf("    Simulated 2400-tok Aegis prompt (enable_thinking=false): steps=%d, anchors=[", steps);
+    for (size_t i = 0; i < checkpoints.size(); ++i) printf("%s%d", i ? "," : "", checkpoints[i]);
+    printf("]\n");
+    check(sl.pf_cursor == 2400, "v3.6 completes full 2400-token prefill cleanly");
+    check(hit_sys_1507, "v3.6 captures static system+settings anchor at 1507 (>1024 tok across chunk 2!)");
+    check(hit_inst_2398, "v3.6 captures pre-[THINK][/THINK] anchor at 2398 (enable_thinking=false multi-turn 100% cache hit!)");
+}
+
 int main() {
-    printf("=== nemo-hyper v3.5 Unit & 256K Stress Test Suite ===\n");
+    printf("=== nemo-hyper v3.6 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
 
     test_int8_kv_and_cow();
@@ -1242,6 +1279,7 @@ int main() {
     test_v34_warm_pin_and_hibernate();
 
     test_ablit_sidecar();
+    test_v36_prefix_anchors();
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
