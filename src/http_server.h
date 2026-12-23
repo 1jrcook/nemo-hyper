@@ -495,8 +495,9 @@ public:
         model.prefill_chunk    = cfg.prefill_chunk;
         model.macro_prefill_m  = cfg.macro_prefill_m;
         model.enable_lookahead = cfg.enable_lookahead;
-        // v3 Elastic ExpertStore trims on demand when Vision loads or 256K-1M KV grows -> only 0.5 GB baseline reserve!
-        const double baseline_headroom_gb = (vision.ready() && !cfg.vision_eager) ? 0.5 : 0.0;
+        // v3 Elastic ExpertStore trims on demand when Vision loads or 256K-1M KV grows;
+        // only reserve 0.5 GB baseline headroom in auto-fit mode (not explicit --ram-budget-gb!).
+        const double baseline_headroom_gb = (ram_budget_gb <= 0.0 && vision.ready() && !cfg.vision_eager) ? 0.5 : 0.0;
         if (!model.load(model_path, ram_budget_gb, run_in, enable_npu, npu_dir, npu_min_m, npu_split, baseline_headroom_gb, cfg.enable_gpu, cfg.ablit_path, cfg.ablit_scale)) {
             return false;
         }
@@ -517,12 +518,20 @@ public:
                 pdir += hbuf;
             }
             prefix_store.configure_disk_cache(pdir, cfg.ctx_cache_gb);
-            heatmap_path_ = cfg.heatmap_path.empty() ? (cfg.ctx_cache_dir + "\\nemo_heat.bin") : cfg.heatmap_path;
+            heatmap_path_ = cfg.heatmap_path.empty() ? (pdir + "\\nemo_heat.bin") : cfg.heatmap_path;
         } else if (!cfg.heatmap_path.empty()) {
             heatmap_path_ = cfg.heatmap_path;
         }
         if (!model.store.full_in_ram() && run_in != "disk") {
-            warm_ranked_ = model.store.load_heatmap_ranked(heatmap_path_);
+            std::string load_heat = heatmap_path_;
+            if (!load_heat.empty() && GetFileAttributesA(load_heat.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                !cfg.ctx_cache_dir.empty() && cfg.heatmap_path.empty()) {
+                std::string fallback_heat = cfg.ctx_cache_dir + "\\nemo_heat.bin";
+                if (GetFileAttributesA(fallback_heat.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    load_heat = fallback_heat;
+                }
+            }
+            warm_ranked_ = model.store.load_heatmap_ranked(load_heat);
             warm_cursor_ = 0;
             warm_done_logged_ = false;
         }
@@ -951,14 +960,25 @@ public:
                 int K = dec.k;
                 int32_t batch_toks[8];
                 SampleDist draft_dists[8];
+                float draft_probs[8]{};
                 bool has_dists = false;
                 batch_toks[0] = next_tok;
 
                 int trunk_pos = state.cur_pos;
                 int mtp_base  = trunk_pos - 1;
                 if (dec.source == SpecSource::Mtp) {
-                    mtp.draft_with_dist(*pool, model, scratch, h_last.data(), next_tok, mtp_base, K,
-                                        req.sample, sampler, ctx_tokens, batch_toks + 1, draft_dists, &ctx_extra, vis);
+                    if (spec_ctrl.should_confidence_gate()) {
+                        auto gate = [&](int d, float p_k, double cum_p, double e_prev) {
+                            return spec_ctrl.accept_draft_confidence(d, p_k, cum_p, e_prev);
+                        };
+                        K = mtp.draft_with_dist_gated(*pool, model, scratch, h_last.data(), next_tok, mtp_base, K,
+                                                      req.sample, sampler, ctx_tokens, batch_toks + 1, draft_dists,
+                                                      draft_probs, gate, &ctx_extra, vis);
+                    } else {
+                        K = mtp.draft_with_dist_gated(*pool, model, scratch, h_last.data(), next_tok, mtp_base, K,
+                                                      req.sample, sampler, ctx_tokens, batch_toks + 1, draft_dists,
+                                                      draft_probs, nullptr, &ctx_extra, vis);
+                    }
                     has_dists = true;
                 } else {
                     for (int k = 0; k < K; ++k) batch_toks[1 + k] = prop.tokens[k];
@@ -967,53 +987,68 @@ public:
                     }
                 }
 
-                const int M = 1 + K;
-                model.forward_batch(*pool, state, scratch, batch_toks, M,
-                                    logits.data(), M, h_batch.data(), true, true, vis);
-
-                int n_accepted = 0;
-                int32_t bonus_tok = -1;
-                for (int i = 0; i < K; ++i) {
-                    int32_t out_t = -1;
-                    bool acc = sampler.verify_speculative(
-                        logits.data() + (size_t)i * V, V, req.sample, ctx_tokens,
-                        batch_toks[1 + i], has_dists ? &draft_dists[i] : nullptr, out_t);
-                    if (acc) {
-                        n_accepted++;
-                        if (!emit_token(out_t)) { alive = false; break; }
-                    } else {
-                        bonus_tok = out_t;
-                        break;
-                    }
-                }
-                if (alive && bonus_tok < 0) {
-                    bonus_tok = sampler.sample(logits.data() + (size_t)K * V, V, req.sample, ctx_tokens);
-                }
-
-                int n_kept = 1 + n_accepted;
-                model.rollback_spec(*pool, state, trunk_pos, n_kept);
-
-                if (mtp.ready && n_accepted > 0) {
-                    if (n_accepted == 1) {
-                        mtp.commit_kv(*pool, model, scratch, h_batch.data(), batch_toks[1], trunk_pos, vis);
-                    } else {
-                        mtp.commit_kv_batch(*pool, model, scratch, h_batch.data(), batch_toks + 1, trunk_pos, n_accepted, vis);
-                    }
-                }
-                std::memcpy(h_last.data(), h_batch.data() + (size_t)n_accepted * 3072, 3072 * sizeof(float));
-
-                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
-                double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
-                gm.spec_proposed += K;
-                gm.spec_accepted += n_accepted;
-                spec_ctrl.record_outcome(dec.source, K, n_accepted, ms, ssd_d, model.store.empty_slot_estimate() == 0);
-                if (dec.source == SpecSource::Lookup) {
-                    suffix_cache.observe(K, n_accepted, prop.window, prop.from_history);
-                }
-
-                if (alive && bonus_tok >= 0) {
-                    next_tok = bonus_tok;
+                if (K <= 0) {
+                    // Confidence gate rejected uncertain depth-0 draft -> fast M=1 trunk pass (zero rollback!)
+                    model.forward_batch(*pool, state, scratch, &next_tok, 1,
+                                        logits.data(), 1, h_last.data(), false, true, vis);
+                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
+                    double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
+                    spec_ctrl.record_outcome(SpecSource::None, 0, 0, ms, ssd_d, model.store.empty_slot_estimate() == 0);
+                    next_tok = hit_think_cap ? TekkenTokenizer::TOK_THINK_END
+                                             : sampler.sample(logits.data(), V, req.sample, ctx_tokens);
                     alive = emit_token(next_tok);
+                } else {
+                    const int M = 1 + K;
+                    model.forward_batch(*pool, state, scratch, batch_toks, M,
+                                        logits.data(), M, h_batch.data(), true, true, vis);
+
+                    int n_accepted = 0;
+                    int32_t bonus_tok = -1;
+                    for (int i = 0; i < K; ++i) {
+                        int32_t out_t = -1;
+                        bool acc = sampler.verify_speculative(
+                            logits.data() + (size_t)i * V, V, req.sample, ctx_tokens,
+                            batch_toks[1 + i], has_dists ? &draft_dists[i] : nullptr, out_t);
+                        if (acc) {
+                            n_accepted++;
+                            if (!emit_token(out_t)) { alive = false; break; }
+                        } else {
+                            bonus_tok = out_t;
+                            break;
+                        }
+                    }
+                    if (alive && bonus_tok < 0) {
+                        bonus_tok = sampler.sample(logits.data() + (size_t)K * V, V, req.sample, ctx_tokens);
+                    }
+
+                    int n_kept = 1 + n_accepted;
+                    model.rollback_spec(*pool, state, trunk_pos, n_kept);
+
+                    if (mtp.ready && n_accepted > 0) {
+                        if (n_accepted == 1) {
+                            mtp.commit_kv(*pool, model, scratch, h_batch.data(), batch_toks[1], trunk_pos, vis);
+                        } else {
+                            mtp.commit_kv_batch(*pool, model, scratch, h_batch.data(), batch_toks + 1, trunk_pos, n_accepted, vis);
+                        }
+                    }
+                    std::memcpy(h_last.data(), h_batch.data() + (size_t)n_accepted * 3072, 3072 * sizeof(float));
+
+                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
+                    double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
+                    gm.spec_proposed += K;
+                    gm.spec_accepted += n_accepted;
+                    spec_ctrl.record_outcome(dec.source, K, n_accepted, ms, ssd_d, model.store.empty_slot_estimate() == 0);
+                    if (dec.source == SpecSource::Mtp && has_dists) {
+                        spec_ctrl.observe_confidence(K, n_accepted, draft_probs);
+                    }
+                    if (dec.source == SpecSource::Lookup) {
+                        suffix_cache.observe(K, n_accepted, prop.window, prop.from_history);
+                    }
+
+                    if (alive && bonus_tok >= 0) {
+                        next_tok = bonus_tok;
+                        alive = emit_token(next_tok);
+                    }
                 }
             }
         }
@@ -1897,15 +1932,25 @@ private:
                 int K = dec.k;
                 int32_t batch_toks[8];
                 SampleDist draft_dists[8];
+                float draft_probs[8]{};
                 bool has_dists = false;
                 batch_toks[0] = sl.next_tok;
                 int trunk_pos = sl.state->cur_pos;
                 int mtp_base  = trunk_pos - 1;
 
                 if (dec.source == SpecSource::Mtp) {
-                    sl.mtp->draft_with_dist(*pool, model, scratch, sl.h_last.data(), sl.next_tok, mtp_base, K,
-                                            r.gen.sample, sl.sampler, sl.ctx_tokens,
-                                            batch_toks + 1, draft_dists, &sl.ctx_extra, vis);
+                    if (spec_ctrl.should_confidence_gate()) {
+                        auto gate = [&](int d, float p_k, double cum_p, double e_prev) {
+                            return spec_ctrl.accept_draft_confidence(d, p_k, cum_p, e_prev);
+                        };
+                        K = sl.mtp->draft_with_dist_gated(*pool, model, scratch, sl.h_last.data(), sl.next_tok, mtp_base, K,
+                                                          r.gen.sample, sl.sampler, sl.ctx_tokens,
+                                                          batch_toks + 1, draft_dists, draft_probs, gate, &sl.ctx_extra, vis);
+                    } else {
+                        K = sl.mtp->draft_with_dist_gated(*pool, model, scratch, sl.h_last.data(), sl.next_tok, mtp_base, K,
+                                                          r.gen.sample, sl.sampler, sl.ctx_tokens,
+                                                          batch_toks + 1, draft_dists, draft_probs, nullptr, &sl.ctx_extra, vis);
+                    }
                     has_dists = true;
                 } else {
                     for (int k = 0; k < K; ++k) batch_toks[1 + k] = prop.tokens[k];
@@ -1914,54 +1959,73 @@ private:
                     }
                 }
 
-                const int M = 1 + K;
-                sl.ensure_logits(M, V);
-                model.forward_batch(*pool, *sl.state, scratch, batch_toks, M,
-                                    sl.logits.data(), M, sl.h_batch.data(), true, true, vis);
+                if (K <= 0) {
+                    // Confidence gate rejected uncertain depth-0 draft -> fast M=1 trunk pass (zero rollback!)
+                    sl.ensure_logits(1, V);
+                    model.forward_batch(*pool, *sl.state, scratch, &sl.next_tok, 1,
+                                        sl.logits.data(), 1, sl.h_last.data(), false, true, vis);
+                    sl.fed_tokens.push_back(sl.next_tok);
+                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                    double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
+                    spec_ctrl.record_outcome(SpecSource::None, 0, 0, ms, ssd_d, model.store.empty_slot_estimate() == 0);
+                    if (mixed_with_pf) sched_dec_ms_ += ms;
 
-                int n_acc = 0;
-                int32_t bonus_tok = -1;
-                bool keep_alive = true;
-                for (int i = 0; i < K; ++i) {
-                    int32_t out_t = -1;
-                    bool acc = sl.sampler.verify_speculative(
-                        sl.logits.data() + (size_t)i * V, V, r.gen.sample, sl.ctx_tokens,
-                        batch_toks[1 + i], has_dists ? &draft_dists[i] : nullptr, out_t);
-                    if (acc) {
-                        ++n_acc;
-                        if (!slot_emit_token(sl, out_t)) { keep_alive = false; break; }
-                    } else {
-                        bonus_tok = out_t;
-                        break;
-                    }
-                }
-                if (keep_alive && bonus_tok < 0) {
-                    bonus_tok = sl.sampler.sample(sl.logits.data() + (size_t)K * V, V, r.gen.sample, sl.ctx_tokens);
-                }
-
-                int n_kept = 1 + n_acc;
-                model.rollback_spec(*pool, *sl.state, trunk_pos, n_kept);
-                for (int i = 0; i < n_kept; ++i) sl.fed_tokens.push_back(batch_toks[i]);
-
-                if (sl.mtp && sl.mtp->ready && n_acc > 0) {
-                    if (n_acc == 1) sl.mtp->commit_kv(*pool, model, scratch, sl.h_batch.data(), batch_toks[1], trunk_pos, vis);
-                    else            sl.mtp->commit_kv_batch(*pool, model, scratch, sl.h_batch.data(), batch_toks + 1, trunk_pos, n_acc, vis);
-                }
-                std::memcpy(sl.h_last.data(), sl.h_batch.data() + (size_t)n_acc * 3072, 3072 * sizeof(float));
-
-                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-                double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
-                sl.spec_proposed += K;
-                sl.spec_accepted += n_acc;
-                spec_ctrl.record_outcome(dec.source, K, n_acc, ms, ssd_d, model.store.empty_slot_estimate() == 0);
-                if (dec.source == SpecSource::Lookup) suffix_cache.observe(K, n_acc, prop.window, prop.from_history);
-                if (mixed_with_pf) sched_dec_ms_ += ms;
-
-                if (!keep_alive) {
-                    finish_slot(sl, true);
-                } else if (bonus_tok >= 0) {
-                    sl.next_tok = bonus_tok;
+                    sl.next_tok = hit_think ? TekkenTokenizer::TOK_THINK_END
+                                            : sl.sampler.sample(sl.logits.data(), V, r.gen.sample, sl.ctx_tokens);
                     if (!slot_emit_token(sl, sl.next_tok)) finish_slot(sl, true);
+                } else {
+                    const int M = 1 + K;
+                    sl.ensure_logits(M, V);
+                    model.forward_batch(*pool, *sl.state, scratch, batch_toks, M,
+                                        sl.logits.data(), M, sl.h_batch.data(), true, true, vis);
+
+                    int n_acc = 0;
+                    int32_t bonus_tok = -1;
+                    bool keep_alive = true;
+                    for (int i = 0; i < K; ++i) {
+                        int32_t out_t = -1;
+                        bool acc = sl.sampler.verify_speculative(
+                            sl.logits.data() + (size_t)i * V, V, r.gen.sample, sl.ctx_tokens,
+                            batch_toks[1 + i], has_dists ? &draft_dists[i] : nullptr, out_t);
+                        if (acc) {
+                            ++n_acc;
+                            if (!slot_emit_token(sl, out_t)) { keep_alive = false; break; }
+                        } else {
+                            bonus_tok = out_t;
+                            break;
+                        }
+                    }
+                    if (keep_alive && bonus_tok < 0) {
+                        bonus_tok = sl.sampler.sample(sl.logits.data() + (size_t)K * V, V, r.gen.sample, sl.ctx_tokens);
+                    }
+
+                    int n_kept = 1 + n_acc;
+                    model.rollback_spec(*pool, *sl.state, trunk_pos, n_kept);
+                    for (int i = 0; i < n_kept; ++i) sl.fed_tokens.push_back(batch_toks[i]);
+
+                    if (sl.mtp && sl.mtp->ready && n_acc > 0) {
+                        if (n_acc == 1) sl.mtp->commit_kv(*pool, model, scratch, sl.h_batch.data(), batch_toks[1], trunk_pos, vis);
+                        else            sl.mtp->commit_kv_batch(*pool, model, scratch, sl.h_batch.data(), batch_toks + 1, trunk_pos, n_acc, vis);
+                    }
+                    std::memcpy(sl.h_last.data(), sl.h_batch.data() + (size_t)n_acc * 3072, 3072 * sizeof(float));
+
+                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                    double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
+                    sl.spec_proposed += K;
+                    sl.spec_accepted += n_acc;
+                    spec_ctrl.record_outcome(dec.source, K, n_acc, ms, ssd_d, model.store.empty_slot_estimate() == 0);
+                    if (dec.source == SpecSource::Mtp && has_dists) {
+                        spec_ctrl.observe_confidence(K, n_acc, draft_probs);
+                    }
+                    if (dec.source == SpecSource::Lookup) suffix_cache.observe(K, n_acc, prop.window, prop.from_history);
+                    if (mixed_with_pf) sched_dec_ms_ += ms;
+
+                    if (!keep_alive) {
+                        finish_slot(sl, true);
+                    } else if (bonus_tok >= 0) {
+                        sl.next_tok = bonus_tok;
+                        if (!slot_emit_token(sl, sl.next_tok)) finish_slot(sl, true);
+                    }
                 }
             }
             return;
@@ -2572,7 +2636,7 @@ private:
                 "\",\"slots\":" + std::to_string(eng.cfg.max_slots) +
                 ",\"slots_active\":" + std::to_string(eng.active_slot_count()) +
                 ",\"parked\":" + std::string(eng.is_parked() ? "true" : "false") +
-                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"3.7.1\"}";
+                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"3.8\"}";
             net_send_json(cs, 200, body_j);
             return;
         }

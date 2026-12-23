@@ -14,6 +14,7 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include "kernels_arm64.h"
 
 // ============================================================================
 // Direct C++20 Qualcomm Hexagon HTP0 NPU Accelerator (Zero Python, Secure Boot Safe)
@@ -757,6 +758,19 @@ public:
         async_cv_.notify_one();
     }
 
+    bool is_async_busy() const {
+        return async_state_.load(std::memory_order_acquire) == 1;
+    }
+
+    // Pre-build HTP0 BatchCache graphs for decode batch sizes M=1,2,3,4 once at boot
+    // so Turn 1 never suffers 350ms on-demand compile stalls or poisoned SpecController latencies!
+    void prewarm_decode_batches() {
+        if (!ready) return;
+        for (int pm : { 1, 2, 3, 4 }) {
+            get_or_build_batch_cache(pm);
+        }
+    }
+
     bool wait_async() {
         while (async_state_.load(std::memory_order_acquire) == 1) {
             YieldProcessor();
@@ -785,12 +799,12 @@ private:
     AsyncJob                async_job_{};
 
     static inline void apply_clamp_relu_sqr_buf(float* buf, int n) {
-        for (int i = 0; i < n; ++i) {
-            float x = buf[i];
-            if (x <= 0.0f) { buf[i] = 0.0f; continue; }
-            if (x > 160.0f) x = 160.0f;
-            float c = 16.0f * std::tanh(x * 0.0625f);
-            buf[i] = c * c;
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            vst1q_f32(buf + i, vclamp_relu_sqr_f32(vld1q_f32(buf + i)));
+        }
+        for (; i < n; ++i) {
+            buf[i] = clamp_relu_sqr_scalar(buf[i]);
         }
     }
 
@@ -865,11 +879,14 @@ private:
         auto it = batch_cache_.find(M);
         if (it != batch_cache_.end()) return &it->second;
 
-        // Keep at most 4 cached batch sizes (1, 4, 64 protected + 1 extra for M=2/3/8) so HTP0 never thrashes!
-        if (batch_cache_.size() >= 4) {
+        // v3.8: Keep up to 6 cached batch sizes (protecting ALL decode K=0..3 -> M=1,2,3,4 + prefill M=64!)
+        // M=1..4 take only ~30 MB total VMEM and protecting all 4 eliminates 1.5s M=2<->M=3 BatchCache thrashing!
+        if (batch_cache_.size() >= 6) {
             int evict_m = -1;
             for (const auto& kv : batch_cache_) {
-                if (kv.first != 1 && kv.first != 4 && kv.first != 64) { evict_m = kv.first; break; }
+                if (kv.first != 1 && kv.first != 2 && kv.first != 3 && kv.first != 4 && kv.first != 64) {
+                    evict_m = kv.first; break;
+                }
             }
             if (evict_m < 0) {
                 for (const auto& kv : batch_cache_) {

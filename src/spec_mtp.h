@@ -126,6 +126,56 @@ public:
         }
     }
 
+    // Draft up to K_max tokens with optional live softmax-confidence gating!
+    // Always commits KV for `base_pos` during k=0. If `gate_fn(k, p_top1, cum_p, e_prev)` returns
+    // false, stops drafting immediately and returns `k` (so `k == 0` routes straight to M=1 trunk!).
+    int draft_with_dist_gated(
+        ThreadPool& pool, NemoModel& model, NemoModel::Scratch& sc,
+        const float* h_trunk_last, int32_t anchor_tok,
+        int base_pos, int K_max,
+        const SampleParams& sp, Sampler& rng, const std::vector<int32_t>& recent,
+        int32_t* out_drafts, SampleDist* out_dists, float* out_probs,
+        const std::function<bool(int depth, float p_k, double cum_p_before, double e_prev)>& gate_fn,
+        const std::vector<int32_t>* ctx_extra = nullptr,
+        const VisEmbLookup* vis = nullptr)
+    {
+        if (!ready || K_max <= 0) return 0;
+        std::memcpy(h_prev_copy_.data(), h_trunk_last, 3072 * sizeof(float));
+        int32_t cur_tok = anchor_tok;
+        std::vector<int32_t> local_recent;
+        if (sp.repeat_penalty != 1.0f && !recent.empty()) {
+            int keep = std::min<int>((int)recent.size(), sp.repeat_last_n);
+            local_recent.assign(recent.end() - keep, recent.end());
+        }
+
+        double cum_p = 1.0;
+        double e_prev = 1.0;
+        int n_drafted = 0;
+        for (int k = 0; k < K_max; ++k) {
+            int pos = base_pos + k;
+            if (pos >= max_ctx) break;
+            SampleDist dist{};
+            float p_k = 1.0f;
+            int32_t pred = step_one(pool, model, sc, h_prev_copy_.data(), cur_tok, pos, h_next_.data(),
+                                    sp, rng, local_recent, out_dists ? &dist : nullptr, ctx_extra, vis, k,
+                                    (gate_fn || out_probs) ? &p_k : nullptr);
+            if (k == 0 && pos + 1 > committed_pos) committed_pos = pos + 1;
+            if (gate_fn && !gate_fn(k, p_k, cum_p, e_prev)) {
+                break;
+            }
+            out_drafts[n_drafted] = pred;
+            if (out_dists) out_dists[n_drafted] = dist;
+            if (out_probs) out_probs[n_drafted] = p_k;
+            ++n_drafted;
+            cum_p *= std::clamp((double)p_k, 0.05, 0.99);
+            e_prev += cum_p;
+            if (sp.repeat_penalty != 1.0f) local_recent.push_back(pred);
+            std::memcpy(h_prev_copy_.data(), h_next_.data(), 3072 * sizeof(float));
+            cur_tok = pred;
+        }
+        return n_drafted;
+    }
+
     // Draft K tokens (K = 1..3) with exact SampleDist output for lossless Leviathan rejection sampling!
     void draft_with_dist(
         ThreadPool& pool, NemoModel& model, NemoModel::Scratch& sc,
@@ -136,31 +186,11 @@ public:
         const std::vector<int32_t>* ctx_extra = nullptr,
         const VisEmbLookup* vis = nullptr)
     {
-        if (!ready || K <= 0) return;
-        std::memcpy(h_prev_copy_.data(), h_trunk_last, 3072 * sizeof(float));
-        int32_t cur_tok = anchor_tok;
-        std::vector<int32_t> local_recent;
-        if (sp.repeat_penalty != 1.0f && !recent.empty()) {
-            int keep = std::min<int>((int)recent.size(), sp.repeat_last_n);
-            local_recent.assign(recent.end() - keep, recent.end());
-        }
-
-        for (int k = 0; k < K; ++k) {
-            int pos = base_pos + k;
-            if (pos >= max_ctx) {
-                out_drafts[k] = cur_tok;
-                if (out_dists) { out_dists[k].count = 1; out_dists[k].ids[0] = cur_tok; out_dists[k].probs[0] = 1.0f; }
-                continue;
-            }
-            SampleDist dist{};
-            int32_t pred = step_one(pool, model, sc, h_prev_copy_.data(), cur_tok, pos, h_next_.data(),
-                                    sp, rng, local_recent, out_dists ? &dist : nullptr, ctx_extra, vis, k);
-            out_drafts[k] = pred;
-            if (out_dists) out_dists[k] = dist;
-            if (k == 0 && pos + 1 > committed_pos) committed_pos = pos + 1;
-            if (sp.repeat_penalty != 1.0f) local_recent.push_back(pred);
-            std::memcpy(h_prev_copy_.data(), h_next_.data(), 3072 * sizeof(float));
-            cur_tok = pred;
+        int got = draft_with_dist_gated(pool, model, sc, h_trunk_last, anchor_tok, base_pos, K,
+                                        sp, rng, recent, out_drafts, out_dists, nullptr, nullptr, ctx_extra, vis);
+        for (int k = got; k < K; ++k) {
+            out_drafts[k] = anchor_tok;
+            if (out_dists) { out_dists[k].count = 1; out_dists[k].ids[0] = anchor_tok; out_dists[k].probs[0] = 1.0f; }
         }
     }
 
@@ -205,7 +235,8 @@ private:
                      SampleDist* out_dist,
                      const std::vector<int32_t>* ctx_extra,
                      const VisEmbLookup* vis,
-                     int draft_depth = 0)
+                     int draft_depth = 0,
+                     float* out_top1_prob = nullptr)
     {
         auto td0 = model.prof.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto& b = model.blocks[model.hdr.cfg.n_blocks];
@@ -284,11 +315,37 @@ private:
         if (sp.temperature <= 1e-5f) {
             pred = Sampler::argmax_penalized_subset(logits_.data(), n_scan, V, sp, recent, ctx_extra);
             if (out_dist) { out_dist->count = 1; out_dist->ids[0] = pred; out_dist->probs[0] = 1.0f; }
+            if (out_top1_prob) {
+                // Fast NEON softmax probability of `pred` over 17K shortlist + ctx_extra (~25 us!)
+                const float max_l = logits_[pred];
+                float32x4_t vmax = vdupq_n_f32(max_l);
+                float32x4_t vsum = vdupq_n_f32(0.0f);
+                const float* lp = logits_.data();
+                int i = 0;
+                for (; i + 3 < n_scan; i += 4) {
+                    vsum = vaddq_f32(vsum, vexpq_fast_f32(vsubq_f32(vld1q_f32(lp + i), vmax)));
+                }
+                float sum = vaddvq_f32(vsum);
+                for (; i < n_scan; ++i) sum += std::exp(std::max(-87.0f, lp[i] - max_l));
+                if (n_scan < V && ctx_extra) {
+                    for (int32_t vid : *ctx_extra) {
+                        if (vid >= n_scan && vid < V) sum += std::exp(std::max(-87.0f, lp[vid] - max_l));
+                    }
+                }
+                *out_top1_prob = (sum > 0.0f) ? std::clamp(1.0f / sum, 0.0f, 1.0f) : 1.0f;
+            }
         } else {
             SampleDist d{};
             Sampler::build_distribution(logits_.data(), V, sp, recent, d, n_scan, ctx_extra);
             pred = rng.sample_from_dist(d);
             if (out_dist) *out_dist = d;
+            if (out_top1_prob) {
+                float p_sel = 0.5f;
+                for (int i = 0; i < d.count; ++i) {
+                    if (d.ids[i] == pred) { p_sel = d.probs[i]; break; }
+                }
+                *out_top1_prob = std::clamp(p_sel, 0.0f, 1.0f);
+            }
         }
 
         if (model.prof.enabled) {

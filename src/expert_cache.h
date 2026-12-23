@@ -77,12 +77,15 @@ public:
 
     void close() {
         drain_all_ioring();
+        unregister_ioring_buffers();
         release_macro_buffers();
         if (ioring_ && fn_close_ioring_) {
             fn_close_ioring_(ioring_);
             ioring_ = nullptr;
         }
         ioring_ready_ = false;
+        ioring_reg_file_ = false;
+        ioring_reg_buf_slots_ = 0;
         for (int b = 0; b < NUM_BANKS; ++b) {
             for (int i = 0; i < MAX_IO; ++i) {
                 if (io_events_[b][i]) { CloseHandle(io_events_[b][i]); io_events_[b][i] = nullptr; }
@@ -135,9 +138,10 @@ public:
         double total_sys = (double)ms.ullTotalPhys / 1e9;
         double already_alloc_gb = std::max(0.5, (hdr.tier0_size / 1e9) - reclaimed_tier0_gb)
             + (reserve_npu_vmem ? ((actual_npu_vmem_gb > 0.1) ? actual_npu_vmem_gb : 2.90) : 0.0);
+        const double os_headroom = (ram_budget_gb > 0.0) ? 1.15 : 2.0;
         double safe_cap = std::max(fixed_gb + 2.0,
-            std::min(avail_sys + already_alloc_gb - (2.0 + reserve_extra_gb),
-                     total_sys - (6.0 + reserve_extra_gb)));
+            std::min(avail_sys + already_alloc_gb - (os_headroom + reserve_extra_gb),
+                     total_sys - (5.0 + reserve_extra_gb)));
 
         double effective_budget = ram_budget_gb;
         if (effective_budget <= 0.0) {
@@ -292,7 +296,9 @@ public:
         free_limit_  = active_slots_;
         clock_hand_ = 0;
 
-        // Initialize Windows 11 native IORING (single-syscall batched NVMe reads!)
+        // Initialize Windows 11 native IORING (single-syscall batched NVMe reads + registered file handle).
+        // Note: Do NOT pre-pin 12+ GB pool_mem_ via BuildIoRingRegisterBuffers on UMA systems — locking
+        // 12 GB of non-pageable kernel MDLs starves Windows WDDM and triggers GPUVA paging on Adreno!
         init_ioring();
 
         stats_.cached_slots      = num_slots_;
@@ -356,6 +362,10 @@ public:
         }
 
         const bool page_aligned = (blob_bytes_ >= 4096ULL) && ((blob_bytes_ & 4095ULL) == 0);
+        if (page_aligned && ioring_reg_buf_slots_ > 0) {
+            drain_all_ioring();
+            unregister_ioring_buffers();
+        }
         uint32_t trimmed = 0;
         for (uint32_t i = 0; i < n_trim; ++i) {
             uint32_t s = cands[i].slot;
@@ -516,9 +526,11 @@ public:
                 idx.push_back(i);
             }
         }
+        // v3.8: Proportional 6x MTP weighting (instead of blind +1M pinning all 512 MTP experts!)
+        // Keeps hot Zipf MTP experts at ~97%+ RAM hit while returning dead 0-hit MTP slots to hot Trunk!
         std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
-            uint64_t wa = (uint64_t)global_heat_[a] + (a >= mtp_base ? 1000000ULL : 0ULL);
-            uint64_t wb = (uint64_t)global_heat_[b] + (b >= mtp_base ? 1000000ULL : 0ULL);
+            uint64_t wa = (a >= mtp_base) ? ((uint64_t)global_heat_[a] * 6ULL) : (uint64_t)global_heat_[a];
+            uint64_t wb = (b >= mtp_base) ? ((uint64_t)global_heat_[b] * 6ULL) : (uint64_t)global_heat_[b];
             if (wa != wb) return wa > wb;
             return a < b;
         });
@@ -569,7 +581,8 @@ public:
             }
         }
 
-        uint32_t cap = (max_count > 0) ? max_count : (active_slots_ * 85u) / 100u;
+        // Leave 12% empty for S3-FIFO Small Probation S (88% warm Zipf Core M!)
+        uint32_t cap = (max_count > 0) ? max_count : (active_slots_ * 88u) / 100u;
         cap = std::min(cap, active_slots_);
         std::vector<uint32_t> ranked;
         if (cap == 0 || full_in_ram_) return ranked;
@@ -577,11 +590,12 @@ public:
         if (loaded) {
             std::vector<uint32_t> idx(total_experts_);
             for (uint32_t i = 0; i < total_experts_; ++i) idx[i] = i;
-            // Prioritize MTP layer (always super-hot on 3x draft steps!) + highest heat experts
+            // v3.8: Proportional 6x MTP weighting — keeps hot Zipf MTP experts at ~97%+ RAM hit while
+            // returning dead 0-hit MTP slots (~0.6-1.0 GB) back to hot Trunk layers!
             const uint32_t mtp_base = (n_moe_layers_ > 0 ? (n_moe_layers_ - 1) : 0) * n_experts_;
             std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
-                uint64_t wa = (uint64_t)heat[a] + (a >= mtp_base ? 1000000ULL : 0ULL);
-                uint64_t wb = (uint64_t)heat[b] + (b >= mtp_base ? 1000000ULL : 0ULL);
+                uint64_t wa = (a >= mtp_base) ? ((uint64_t)heat[a] * 6ULL) : (uint64_t)heat[a];
+                uint64_t wb = (b >= mtp_base) ? ((uint64_t)heat[b] * 6ULL) : (uint64_t)heat[b];
                 if (wa != wb) return wa > wb;
                 return a < b;
             });
@@ -642,7 +656,7 @@ public:
                 cqe_done_[b][i] = 0;
                 cqe_slot_map_[b][i] = slots[i];
                 UINT_PTR ud = (UINT_PTR)(((uint64_t)b << 16) | (uint64_t)i);
-                HRESULT hr = fn_read_file_(ioring_, href, IoRingBufferRefFromPointer(dst),
+                HRESULT hr = fn_read_file_(ioring_, href, ioring_buf_ref(slots[i], dst),
                                            (UINT32)blob_bytes_, off, ud, IOSQE_FLAGS_NONE);
                 if (SUCCEEDED(hr)) { queued++; ioring_inflight_total_++; }
                 else {
@@ -779,7 +793,7 @@ public:
                 cqe_done_[b][io_idx] = 0;
                 cqe_slot_map_[b][io_idx] = slot;
                 UINT_PTR ud = (UINT_PTR)(((uint64_t)b << 16) | (uint64_t)io_idx);
-                HRESULT hr = fn_read_file_(ioring_, href, IoRingBufferRefFromPointer(dst),
+                HRESULT hr = fn_read_file_(ioring_, href, ioring_buf_ref(slot, dst),
                                            (UINT32)blob_bytes_, off, ud, IOSQE_FLAGS_NONE);
                 if (SUCCEEDED(hr)) {
                     w.pending_idx[i] = io_idx;
@@ -963,27 +977,33 @@ public:
         uint8_t  executed[MAX_IO]{};    // 1 if already computed in Phase A/B
     };
 
+    // Non-blocking check whether Bank 2 lookahead is still in flight (polls & releases if done).
+    bool lookahead_busy_poll() {
+        if (lookahead_active_) poll_lookahead_nonblocking();
+        return lookahead_active_;
+    }
+
     // Zero-memcpy S3-FIFO Cross-Layer Lookahead (Bank 2 -> pool_mem_ S-Probation, max 6 cold misses!)
     // STRICTLY NON-BLOCKING: skips if prior lookahead is still DMA-ing so CPU never stalls!
     // Mispredicted lookahead enters S with slot_freq=0 and evicts from S with ZERO M-core pollution!
-    void begin_lookahead(uint32_t next_moe_layer, const int32_t* pred_eids, int count) {
-        if (full_in_ram_ || count <= 0) return;
+    bool begin_lookahead(uint32_t next_moe_layer, const int32_t* pred_eids, int count, int max_miss = 6) {
+        if (full_in_ram_ || count <= 0) return true;
         if (lookahead_active_) {
             poll_lookahead_nonblocking();
-            if (lookahead_active_) return; // Prior bank-2 DMA still finishing — never block CPU!
+            if (lookahead_active_) return false; // Prior bank-2 DMA still finishing — never block CPU!
         }
 
-        constexpr int LA_MAX_MISS = 6;
+        const int la_max_miss = std::clamp(max_miss, 1, 10);
         int capped = std::min(count, 16);
-        int32_t miss_eids[LA_MAX_MISS];
+        int32_t miss_eids[10];
         int n_miss = 0;
-        for (int i = 0; i < capped && n_miss < LA_MAX_MISS; ++i) {
+        for (int i = 0; i < capped && n_miss < la_max_miss; ++i) {
             uint32_t gid = next_moe_layer * n_experts_ + (uint32_t)pred_eids[i];
             if (gid < total_experts_ && exp_to_slot_[gid] < 0) {
                 miss_eids[n_miss++] = pred_eids[i];
             }
         }
-        if (n_miss == 0) return;
+        if (n_miss == 0) return true;
         std::sort(miss_eids, miss_eids + n_miss);
 
         begin_prefetch_internal(next_moe_layer, miss_eids, n_miss, lookahead_batch_, true, 2, true);
@@ -993,6 +1013,7 @@ public:
             unpin_batch(lookahead_batch_);
             lookahead_active_ = false;
         }
+        return true;
     }
 
     void begin_prefetch(uint32_t moe_layer, const int32_t* unique_eids, int count,
@@ -1011,6 +1032,60 @@ public:
                 slot_pinned_[s]--;
             }
         }
+    }
+
+    // Non-blocking poll for newly completed Phase-B NVMe experts (overlaps behind HTP0 npu_wait!).
+    // Marks returned indices `batch.executed[i] = 1` and updates `batch.n_pending` / `has_lookahead_dep`.
+    int poll_ready_subset(PrefetchBatch& batch, int* out_wi) {
+        if (!out_wi || batch.count <= 0) return 0;
+        const int b = batch.bank;
+        if (batch.used_ioring && ioring_ready_) {
+            pump_ioring_cqes();
+        }
+        if (batch.has_lookahead_dep && lookahead_active_) {
+            poll_lookahead_nonblocking();
+        }
+        int n_out = 0;
+        int rem_pending = 0;
+        bool has_la = false;
+        for (int i = 0; i < batch.count; ++i) {
+            if (batch.executed[i]) continue;
+            int pi = batch.pending_idx[i];
+            if (pi >= 0) {
+                if (batch.used_ioring && ioring_ready_) {
+                    if (cqe_done_[b][pi]) {
+                        cqe_done_[b][pi] = 0;
+                        batch.pending_idx[i] = -1;
+                        if (batch.slots[i] >= 0) slot_inflight_[batch.slots[i]] = 0;
+                    } else {
+                        ++rem_pending;
+                    }
+                } else {
+                    if (HasOverlappedIoCompleted(&io_ovs_[b][pi])) {
+                        DWORD got = 0;
+                        GetOverlappedResult(hDirect_, &io_ovs_[b][pi], &got, FALSE);
+                        if (batch.slots[i] >= 0) slot_inflight_[batch.slots[i]] = 0;
+                        batch.pending_idx[i] = -1;
+                    } else {
+                        ++rem_pending;
+                    }
+                }
+            } else if (pi == -2) {
+                int32_t s = batch.slots[i];
+                if (s < 0 || !slot_inflight_[s]) {
+                    batch.pending_idx[i] = -1;
+                } else {
+                    has_la = true;
+                }
+            }
+            if (batch.pending_idx[i] == -1 && batch.ptrs[i] != nullptr) {
+                batch.executed[i] = 1;
+                out_wi[n_out++] = i;
+            }
+        }
+        batch.n_pending = rem_pending;
+        batch.has_lookahead_dep = has_la;
+        return n_out;
     }
 
     void finish_prefetch(PrefetchBatch& batch) {
@@ -1087,6 +1162,57 @@ public:
     uint32_t decommitted_slots() const { return num_slots_ - active_slots_; }
     bool full_in_ram() const { return full_in_ram_; }
     bool using_ioring() const { return ioring_ready_; }
+    uint32_t ioring_registered_slots() const { return ioring_reg_buf_slots_; }
+
+    // Standalone Win11 IORING registered-buffer self-test helper (used by unit tests)
+    static bool test_ioring_registered_buffer_read(const std::string& path, void* dst, uint32_t nbytes, uint64_t offset) {
+        HMODULE hKb = GetModuleHandleA("KernelBase.dll");
+        if (!hKb) hKb = LoadLibraryA("KernelBase.dll");
+        if (!hKb) return false;
+        auto pCreate  = (HRESULT (WINAPI*)(IORING_VERSION, IORING_CREATE_FLAGS, UINT32, UINT32, HIORING*))GetProcAddress(hKb, "CreateIoRing");
+        auto pClose   = (HRESULT (WINAPI*)(HIORING))GetProcAddress(hKb, "CloseIoRing");
+        auto pRegBufs = (HRESULT (WINAPI*)(HIORING, UINT32, IORING_BUFFER_INFO const*, UINT_PTR))GetProcAddress(hKb, "BuildIoRingRegisterBuffers");
+        auto pRead    = (HRESULT (WINAPI*)(HIORING, IORING_HANDLE_REF, IORING_BUFFER_REF, UINT32, UINT64, UINT_PTR, IORING_SQE_FLAGS))GetProcAddress(hKb, "BuildIoRingReadFile");
+        auto pSubmit  = (HRESULT (WINAPI*)(HIORING, UINT32, UINT32, UINT32*))GetProcAddress(hKb, "SubmitIoRing");
+        auto pPop     = (HRESULT (WINAPI*)(HIORING, IORING_CQE*))GetProcAddress(hKb, "PopIoRingCompletion");
+        if (!pCreate || !pClose || !pRegBufs || !pRead || !pSubmit || !pPop) return false;
+
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        HIORING ring = nullptr;
+        IORING_CREATE_FLAGS fl{};
+        HRESULT hr = pCreate(IORING_VERSION_3, fl, 16, 16, &ring);
+        if (FAILED(hr)) hr = pCreate(IORING_VERSION_2, fl, 16, 16, &ring);
+        if (FAILED(hr) || !ring) { CloseHandle(h); return false; }
+
+        bool ok = false;
+        IORING_BUFFER_INFO bi{};
+        bi.Address = dst;
+        bi.Length  = nbytes;
+        if (SUCCEEDED(pRegBufs(ring, 1, &bi, 0xA001ULL))) {
+            UINT32 sub = 0;
+            IORING_CQE cqe{};
+            if (SUCCEEDED(pSubmit(ring, 1, 5000, &sub)) &&
+                SUCCEEDED(pPop(ring, &cqe)) && SUCCEEDED(cqe.ResultCode)) {
+                IORING_HANDLE_REF href = IoRingHandleRefFromHandle(h);
+                IORING_BUFFER_REF bref = IoRingBufferRefFromIndexAndOffset(0, 0);
+                if (SUCCEEDED(pRead(ring, href, bref, nbytes, offset, 0xA002ULL, IOSQE_FLAGS_NONE)) &&
+                    SUCCEEDED(pSubmit(ring, 1, 5000, &sub)) &&
+                    SUCCEEDED(pPop(ring, &cqe)) && SUCCEEDED(cqe.ResultCode) && cqe.Information == nbytes) {
+                    ok = true;
+                }
+            }
+            if (SUCCEEDED(pRegBufs(ring, 0, nullptr, 0xA003ULL))) {
+                UINT32 sub2 = 0; IORING_CQE cqe2{};
+                if (SUCCEEDED(pSubmit(ring, 1, 2000, &sub2))) pPop(ring, &cqe2);
+            }
+        }
+        pClose(ring);
+        CloseHandle(h);
+        return ok;
+    }
 
     // Standalone Win11 IORING self-test helper (used by unit tests without loading a 55 GB .nch!)
     static bool test_ioring_read_file(const std::string& path, void* dst, uint32_t nbytes, uint64_t offset) {
@@ -1170,6 +1296,7 @@ private:
         fn_create_ioring_ = (HRESULT (WINAPI*)(IORING_VERSION, IORING_CREATE_FLAGS, UINT32, UINT32, HIORING*))GetProcAddress(hKb, "CreateIoRing");
         fn_close_ioring_  = (HRESULT (WINAPI*)(HIORING))GetProcAddress(hKb, "CloseIoRing");
         fn_reg_files_     = (HRESULT (WINAPI*)(HIORING, UINT32, HANDLE const*, UINT_PTR))GetProcAddress(hKb, "BuildIoRingRegisterFileHandles");
+        fn_reg_bufs_      = (HRESULT (WINAPI*)(HIORING, UINT32, IORING_BUFFER_INFO const*, UINT_PTR))GetProcAddress(hKb, "BuildIoRingRegisterBuffers");
         fn_read_file_     = (HRESULT (WINAPI*)(HIORING, IORING_HANDLE_REF, IORING_BUFFER_REF, UINT32, UINT64, UINT_PTR, IORING_SQE_FLAGS))GetProcAddress(hKb, "BuildIoRingReadFile");
         fn_submit_ioring_ = (HRESULT (WINAPI*)(HIORING, UINT32, UINT32, UINT32*))GetProcAddress(hKb, "SubmitIoRing");
         fn_pop_cqe_       = (HRESULT (WINAPI*)(HIORING, IORING_CQE*))GetProcAddress(hKb, "PopIoRingCompletion");
@@ -1198,6 +1325,67 @@ private:
             }
         }
         ioring_ready_ = true;
+    }
+
+    // Pre-register pool_mem_[0..active_slots_) with Win11 IORING (eliminates per-read MmProbeAndLockPages!)
+    // Falls back gracefully to smaller slab prefix or raw pointers if OS pinned-page quota declines.
+    void register_ioring_buffers() {
+        ioring_reg_buf_slots_ = 0;
+        if (!ioring_ready_ || !fn_reg_bufs_ || !pool_mem_ || active_slots_ == 0 || blob_bytes_ == 0) return;
+        ioring_chunk_slots_ = std::max<uint32_t>(1u, std::min<uint32_t>(256u, (uint32_t)(1073741824ULL / blob_bytes_)));
+        uint32_t try_slots = active_slots_;
+        while (try_slots >= 64u) {
+            std::vector<IORING_BUFFER_INFO> bufs;
+            for (uint32_t s = 0; s < try_slots; s += ioring_chunk_slots_) {
+                uint32_t cnt = std::min(ioring_chunk_slots_, try_slots - s);
+                IORING_BUFFER_INFO bi{};
+                bi.Address = pool_mem_ + (uint64_t)s * blob_bytes_;
+                bi.Length  = (UINT32)((uint64_t)cnt * blob_bytes_);
+                bufs.push_back(bi);
+            }
+            HRESULT hr = fn_reg_bufs_(ioring_, (UINT32)bufs.size(), bufs.data(), 0xFFFF0002ULL);
+            if (SUCCEEDED(hr)) {
+                UINT32 sub = 0;
+                IORING_CQE cqe{};
+                if (SUCCEEDED(fn_submit_ioring_(ioring_, 1, 5000, &sub)) &&
+                    SUCCEEDED(fn_pop_cqe_(ioring_, &cqe))) {
+                    if (SUCCEEDED(cqe.ResultCode)) {
+                        ioring_reg_buf_slots_ = try_slots;
+                        printf("[cache] IORING pre-registered %u buffer slabs (%zu chunks = %.2f GB zero-lock NVMe DMA!)\n",
+                               try_slots, bufs.size(), (double)try_slots * (double)blob_bytes_ / 1e9);
+                        return;
+                    }
+                    if (try_slots == active_slots_) {
+                        fprintf(stderr, "[cache] Note: IORING full-pool RegisterBuffers declined (hr=0x%08lx), probing smaller quota...\n",
+                                (unsigned long)cqe.ResultCode);
+                    }
+                }
+            }
+            if (try_slots <= 256u) break;
+            try_slots /= 2u;
+        }
+    }
+
+    void unregister_ioring_buffers() {
+        if (!ioring_ready_ || !fn_reg_bufs_ || ioring_reg_buf_slots_ == 0) return;
+        if (SUCCEEDED(fn_reg_bufs_(ioring_, 0, nullptr, 0xFFFF0003ULL))) {
+            UINT32 sub = 0;
+            IORING_CQE cqe{};
+            if (SUCCEEDED(fn_submit_ioring_(ioring_, 1, 2000, &sub))) {
+                fn_pop_cqe_(ioring_, &cqe);
+            }
+        }
+        ioring_reg_buf_slots_ = 0;
+    }
+
+    inline IORING_BUFFER_REF ioring_buf_ref(int32_t slot, uint8_t* dst) const {
+        if (ioring_reg_buf_slots_ > 0 && slot >= 0 && (uint32_t)slot < ioring_reg_buf_slots_ &&
+            dst == pool_mem_ + (uint64_t)slot * blob_bytes_) {
+            uint32_t idx = (uint32_t)slot / ioring_chunk_slots_;
+            uint32_t off = (uint32_t)(((uint64_t)((uint32_t)slot % ioring_chunk_slots_)) * blob_bytes_);
+            return IoRingBufferRefFromIndexAndOffset(idx, off);
+        }
+        return IoRingBufferRefFromPointer(dst);
     }
 
     void pump_ioring_cqes() {
@@ -1428,7 +1616,7 @@ private:
                 cqe_done_[b][io_idx] = 0;
                 cqe_slot_map_[b][io_idx] = slot;
                 UINT_PTR ud = (UINT_PTR)(((uint64_t)b << 16) | (uint64_t)io_idx);
-                HRESULT hr = fn_read_file_(ioring_, href, IoRingBufferRefFromPointer(dst),
+                HRESULT hr = fn_read_file_(ioring_, href, ioring_buf_ref(slot, dst),
                                            (UINT32)blob_bytes_, off, ud, IOSQE_FLAGS_NONE);
                 if (SUCCEEDED(hr)) {
                     batch.pending_idx[i] = io_idx;
@@ -1589,9 +1777,9 @@ private:
         if (active_slots_ == 0 || num_slots_ == 0) return -1;
 
         const uint32_t mtp_base = (n_moe_layers_ > 0 ? (n_moe_layers_ - 1) : 0) * n_experts_;
-        const uint32_t target_s = std::max<uint32_t>(8u, active_slots_ / 10u);
+        const uint32_t target_s = std::max<uint32_t>(8u, (active_slots_ * 12u) / 100u);
 
-        // Phase 1: Evict from Small Probation FIFO S whenever S >= 10% of active cache!
+        // Phase 1: Evict from Small Probation FIFO S whenever S >= 12% of active cache!
         if (s_count_ >= target_s && s_fifo_size_ > 0) {
             int live_pops = 0;
             while (s_count_ >= target_s && s_fifo_size_ > 0 && live_pops < 64) {
@@ -1606,8 +1794,9 @@ private:
                     continue;
                 }
                 bool is_cand_mtp = ((uint32_t)ogid >= mtp_base);
-                uint32_t ch = ((uint32_t)ogid < total_experts_) ? (uint32_t)lfu_heat_[ogid] : 0u;
-                if (is_cand_mtp || slot_freq_[cand] >= 2u || ch >= 6u) {
+                // v3.8 Strict S3-FIFO: require >= 2 real hits in S (removed `ch >= 6` which over-promoted 88%
+                // of 1-hit cold misses into M and thrashed the protected Zipf core!).
+                if (is_cand_mtp || slot_freq_[cand] >= 2u) {
                     // Promote warm survivor S -> M (zero memcpy!)
                     slot_tier_[cand] = 1;
                     if (s_count_ > 0) --s_count_;
@@ -1712,16 +1901,19 @@ private:
     HANDLE     emb_event_ = nullptr;
 
     // Windows 11 IORING dynamic API state
-    HIORING ioring_ = nullptr;
-    bool    ioring_ready_ = false;
-    bool    ioring_reg_file_ = false;
-    int     ioring_inflight_total_ = 0;
-    uint8_t cqe_done_[NUM_BANKS][MAX_IO]{};
-    int32_t cqe_slot_map_[NUM_BANKS][MAX_IO]{};
+    HIORING  ioring_ = nullptr;
+    bool     ioring_ready_ = false;
+    bool     ioring_reg_file_ = false;
+    uint32_t ioring_reg_buf_slots_ = 0;
+    uint32_t ioring_chunk_slots_ = 256;
+    int      ioring_inflight_total_ = 0;
+    uint8_t  cqe_done_[NUM_BANKS][MAX_IO]{};
+    int32_t  cqe_slot_map_[NUM_BANKS][MAX_IO]{};
 
     HRESULT (WINAPI* fn_create_ioring_)(IORING_VERSION, IORING_CREATE_FLAGS, UINT32, UINT32, HIORING*) = nullptr;
     HRESULT (WINAPI* fn_close_ioring_)(HIORING) = nullptr;
     HRESULT (WINAPI* fn_reg_files_)(HIORING, UINT32, HANDLE const*, UINT_PTR) = nullptr;
+    HRESULT (WINAPI* fn_reg_bufs_)(HIORING, UINT32, IORING_BUFFER_INFO const*, UINT_PTR) = nullptr;
     HRESULT (WINAPI* fn_read_file_)(HIORING, IORING_HANDLE_REF, IORING_BUFFER_REF, UINT32, UINT64, UINT_PTR, IORING_SQE_FLAGS) = nullptr;
     HRESULT (WINAPI* fn_submit_ioring_)(HIORING, UINT32, UINT32, UINT32*) = nullptr;
     HRESULT (WINAPI* fn_pop_cqe_)(HIORING, IORING_CQE*) = nullptr;

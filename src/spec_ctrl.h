@@ -236,6 +236,7 @@ public:
     double   ssd_wait_ewma_ = 0.0;
     bool     steady_high_ssd_ = false;
     bool     was_steady_ = false;
+    double   conf_cal_ = 0.92;   // Online calibration factor: empirical_acc / draft_p_top1
     mutable uint64_t decide_ticks_ = 0;
 
     std::atomic<uint64_t> mtp_steps{0}, mtp_proposed{0}, mtp_accepted{0};
@@ -274,6 +275,44 @@ public:
         return sum;
     }
 
+    // v3.8 Confidence-Gated Dynamic MTP (K in {0, 1, 2, 3}):
+    // Active under Auto mode on SSD-bound tight-RAM regimes (18-22 GB) where verifying a
+    // doomed low-confidence draft token wastes +30-40 ms of NVMe reads + pollutes expert cache!
+    bool should_confidence_gate() const {
+        return mode == SpecMode::Auto && steady_high_ssd_;
+    }
+
+    // Closed-form throughput-optimal confidence gate for drafting depth `d` (0, 1, 2):
+    //   Accepts drafting token `d` iff marginal expected token gain exceeds marginal latency ratio:
+    //     (E_prev + cal * cum_p_after) / T_{d+1} > E_prev / T_d
+    //   where T_0..T_3 are REAL measured EWMA step latencies!
+    bool accept_draft_confidence(int d, float p_k, double cum_p_before, double e_prev) const {
+        if (d < 0 || d >= 3) return false;
+        const double t0 = std::max(10.0, step_ms[0]);
+        const double t_prev = (step_obs[d] >= 2) ? step_ms[d] : (t0 * (1.0 + 0.34 * d));
+        const double t_cur  = (step_obs[d + 1] >= 2) ? step_ms[d + 1] : (t0 * (1.0 + 0.34 * (d + 1)));
+        const double cost_ratio = std::clamp((t_cur - t_prev) / std::max(10.0, t_prev), 0.14, 0.70);
+        const double p_eff = std::clamp((double)p_k * conf_cal_, 0.02, 0.99);
+        const double cum_after = cum_p_before * p_eff;
+        const double req = e_prev * cost_ratio;
+        const double min_floor = (d == 0) ? 0.30 : ((d == 1) ? 0.32 : 0.36);
+        const double max_ceil  = (d == 0) ? 0.70 : ((d == 1) ? 0.76 : 0.82);
+        const double thresh = std::clamp(req, min_floor, max_ceil);
+        return cum_after >= thresh;
+    }
+
+    void observe_confidence(int proposed, int accepted, const float* draft_probs) {
+        if (proposed <= 0 || !draft_probs) return;
+        const int lim = std::min(proposed, 3);
+        for (int d = 0; d < lim; ++d) {
+            double pred = std::clamp((double)draft_probs[d], 0.15, 0.99);
+            double obs  = (d < accepted) ? 1.0 : 0.0;
+            double ratio = std::clamp(obs / pred, 0.40, 1.35);
+            conf_cal_ = std::clamp(conf_cal_ * 0.94 + ratio * 0.06, 0.70, 1.15);
+            if (d >= accepted) break;
+        }
+    }
+
     SpecDecision decide(bool mtp_ready, int lookup_avail, float lookup_prob) const {
         if (mode == SpecMode::None) return {SpecSource::None, 0};
         if (mode == SpecMode::Mtp) {
@@ -299,37 +338,36 @@ public:
 
         const int k_cap = std::clamp(max_mtp_k, 1, 3);
         if (mtp_ready) {
-            int best_k = 0;
-            double best_mtp_rate = best_rate;
-            const double eff_share = steady_high_ssd_ ? 0.28 : token_share;
-            for (int k = 1; k <= k_cap; ++k) {
-                double est_ms = (step_obs[k] >= 2)
-                    ? step_ms[k]
-                    : (step_ms[0] * (1.0 + eff_share * k) + mtp_draft_ms * k);
-                double rate = expected_tokens_mtp(k) / std::max(5.0, est_ms);
-                if (rate > best_mtp_rate * 1.01) {
-                    best_mtp_rate = rate;
-                    best_k = k;
+            if (should_confidence_gate()) {
+                // In SSD-bound regime, delegate exact per-token K in {0, 1, 2, 3} to live
+                // MTP softmax confidence gating (zero wasted NVMe reads on uncertain tokens,
+                // while unlocking K=2..3 on high-confidence streaks!).
+                best = {SpecSource::Mtp, k_cap};
+                best_rate = std::max(best_rate, expected_tokens_mtp(1) / std::max(5.0, step_ms[1]));
+            } else {
+                int best_k = 0;
+                double best_mtp_rate = best_rate;
+                const double eff_share = steady_high_ssd_ ? 0.28 : token_share;
+                for (int k = 1; k <= k_cap; ++k) {
+                    double est_ms = (step_obs[k] >= 2)
+                        ? step_ms[k]
+                        : (step_ms[0] * (1.0 + eff_share * k) + mtp_draft_ms * k);
+                    double rate = expected_tokens_mtp(k) / std::max(5.0, est_ms);
+                    if (rate > best_mtp_rate * 1.01) {
+                        best_mtp_rate = rate;
+                        best_k = k;
+                    }
                 }
-            }
-            if (best_k > 0) {
-                // Fast calibration on tight-RAM steady-state SSD regimes: once we have >= 2 steps total,
-                // immediately collect 2 observations of K=2 and 2 of K=1 so within 6 steps the online
-                // throughput bandit converges to the exact optimal K (e.g. K=1 at 18-20 GB, K=2/3 at 24-30 GB)!
-                const uint64_t mtp_obs_tot = step_obs[1] + step_obs[2] + step_obs[3];
-                if (steady_high_ssd_ && k_cap >= 2 && mtp_obs_tot >= 2) {
-                    if (k_cap >= 3 && step_obs[2] < 2) best_k = 2;
-                    else if (step_obs[1] < 2) best_k = 1;
-                } else if ((decide_ticks_ % 24ULL) == 0 && k_cap >= 2) {
-                    // Lightweight exploration every 24 steps to adapt when prompt switches prose <-> code or power state changes!
-                    int probe_k = (best_k < k_cap) ? (best_k + 1) : (best_k - 1);
-                    if (probe_k >= 1 && probe_k <= k_cap) best_k = probe_k;
+                if (best_k > 0) {
+                    if ((decide_ticks_ % 24ULL) == 0 && k_cap >= 2) {
+                        int probe_k = (best_k < k_cap) ? (best_k + 1) : (best_k - 1);
+                        if (probe_k >= 1 && probe_k <= k_cap) best_k = probe_k;
+                    }
+                    best_rate = best_mtp_rate;
+                    best = {SpecSource::Mtp, best_k};
+                } else if ((decide_ticks_ % 16ULL) == 0) {
+                    best = {SpecSource::Mtp, 1};
                 }
-                best_rate = best_mtp_rate;
-                best = {SpecSource::Mtp, best_k};
-            } else if ((decide_ticks_ % 16ULL) == 0) {
-                // Never permanently lock out MTP after a transient spike: probe K=1 periodically!
-                best = {SpecSource::Mtp, 1};
             }
         }
         if (lookup_avail > 0) {
@@ -387,17 +425,24 @@ public:
                 }
             }
             if (proposed >= 1 && proposed <= 3 && eff_ms > 5.0 && eff_ms < 5000.0) {
+                // Guard against one-time Turn-1 HTP0 first-dispatch graph-init spikes (~350-500ms)
+                // poisoning step_ms[1..3] and locking out profitable K=2/K=3!
+                const double base_ref = std::max(30.0, step_ms[0]);
+                const double init_cap = std::max(140.0, base_ref * (1.0 + 0.55 * (double)proposed));
                 if (step_obs[proposed] == 0) {
-                    step_ms[proposed] = eff_ms;
+                    if (eff_ms <= init_cap) {
+                        step_ms[proposed] = eff_ms;
+                        ++step_obs[proposed];
+                    }
                 } else {
                     const double am = (step_obs[proposed] < 4) ? 0.45 : 0.15;
-                    double clamped = std::clamp(eff_ms, step_ms[proposed] * 0.5, step_ms[proposed] * 1.8);
+                    double clamped = std::clamp(eff_ms, step_ms[proposed] * 0.5, step_ms[proposed] * 1.6);
                     step_ms[proposed] = step_ms[proposed] * (1.0 - am) + clamped * am;
+                    ++step_obs[proposed];
                 }
-                ++step_obs[proposed];
                 // Keep unobserved step_ms[0] anchored to current power-state / context speed
                 // so a stale hardcoded 55ms prior never falsely beats real battery/256K K=3 latency!
-                if (step_obs[0] == 0) {
+                if (step_obs[0] == 0 && step_obs[proposed] > 0) {
                     double est0 = step_ms[proposed] / (1.0 + token_share * (double)proposed);
                     step_ms[0] = est0;
                     base_ms    = est0;

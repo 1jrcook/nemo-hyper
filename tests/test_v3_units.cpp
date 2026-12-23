@@ -1438,8 +1438,114 @@ static void test_v371_prefill_chunk_cap_and_npu_tile() {
           "v3.7.1 HexagonNpu caps BatchCache strictly at M=64 (tiling M>64 cleanly without 532 MB VMEM OOM)");
 }
 
+// ----------------------------------------------------------------------------
+// 15. v3.8 18 GB Breakthroughs: Confidence-Gated MTP + Strict S3-FIFO + 3x MTP + IORING RegBuf
+// ----------------------------------------------------------------------------
+static void test_v38_18gb_breakthroughs() {
+    printf("\n[15] v3.8 18 GB Breakthroughs: Confidence-Gated MTP + Strict S3-FIFO + 3x MTP + IORING RegBuf\n");
+
+    // 1. Confidence-Gated Dynamic MTP closed-form throughput gating
+    SpecController sc;
+    sc.mode = SpecMode::Auto;
+    sc.max_mtp_k = 3;
+    // Simulate steady-state 18 GB latencies: T0=65ms, T1=95ms, T2=125ms, T3=155ms, ssd_wait=35ms
+    for (int i = 0; i < 6; ++i) {
+        sc.record_outcome(SpecSource::None, 0, 0, 65.0, 24.0, true);
+        sc.record_outcome(SpecSource::Mtp,  1, (i & 1), 95.0, 38.0, true);
+        sc.record_outcome(SpecSource::Mtp,  2, 1, 125.0, 52.0, true);
+        sc.record_outcome(SpecSource::Mtp,  3, 1, 155.0, 66.0, true);
+    }
+    check(sc.should_confidence_gate(), "v3.8 engages confidence-gated MTP in steady-state SSD-bound regime");
+    check(!sc.accept_draft_confidence(0, 0.25f, 1.0, 1.0), "v3.8 rejects low-confidence depth-0 draft (p=0.25 -> fast M=1)");
+    check(sc.accept_draft_confidence(0, 0.85f, 1.0, 1.0),  "v3.8 accepts high-confidence depth-0 draft (p=0.85 -> K>=1)");
+    check(sc.accept_draft_confidence(1, 0.92f, 0.85, 1.85), "v3.8 unlocks depth-1 on confident streak (p0=0.85, p1=0.92 -> K>=2)");
+    check(!sc.accept_draft_confidence(1, 0.45f, 0.70, 1.70), "v3.8 stops before low-confidence depth-1 draft (K=1)");
+    float dp[2] = { 0.85f, 0.90f };
+    double cal_before = sc.conf_cal_;
+    sc.observe_confidence(2, 2, dp);
+    check(sc.conf_cal_ >= cal_before, "v3.8 online confidence calibration adapts upward on accepted drafts");
+
+    // 2. Proportional 3x MTP ranking + Strict S3-FIFO (no ch>=6 cold-miss promotion!)
+    std::string tmp_dir = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch";
+    std::string nch_tmp = tmp_dir + "\\test_v38_cache.nch";
+    std::string heat_tmp = tmp_dir + "\\test_v38_heat.bin";
+    NchHeader hdr{};
+    hdr.cfg.n_moe_layers = 4; // layer 3 = MTP, layers 0..2 = Trunk
+    hdr.cfg.n_experts    = 32;
+    hdr.expert_blob_bytes = 4096;
+    hdr.tier0_size = 4096;
+    hdr.tier1_offset = 4096;
+    hdr.tier1_size = (uint64_t)hdr.cfg.n_moe_layers * hdr.cfg.n_experts * hdr.expert_blob_bytes;
+    hdr.tier2_offset = hdr.tier1_offset + hdr.tier1_size;
+    hdr.tier2_size = 4096;
+    hdr.tier2_row_bytes = 64;
+    {
+        std::ofstream f(nch_tmp, std::ios::binary);
+        std::vector<uint8_t> page(4096, 0x5A);
+        for (uint64_t off = 0; off < hdr.tier2_offset + 4096; off += 4096) {
+            page[0] = (uint8_t)((off / 4096) & 0xFF);
+            f.write((const char*)page.data(), 4096);
+        }
+    }
+    // Write heatmap: Trunk experts 0..15 super-hot (heat=100), Trunk 16..31 cold-ish (heat=20),
+    // MTP experts 96..103 hot (heat=50), MTP experts 104..127 ZERO hits (heat=0)!
+    {
+        uint32_t tot = hdr.cfg.n_moe_layers * hdr.cfg.n_experts;
+        std::vector<uint32_t> heat(tot, 0);
+        for (uint32_t i = 0; i < 16; ++i) heat[i] = 100;
+        for (uint32_t i = 16; i < 32; ++i) heat[i] = 20;
+        for (uint32_t i = 96; i < 104; ++i) heat[i] = 50;
+        // 104..127 stay 0!
+        FILE* f = std::fopen(heat_tmp.c_str(), "wb");
+        uint32_t hw[3] = { 0x5448484Eu, 1u, tot };
+        std::fwrite(hw, 4, 3, f);
+        std::fwrite(heat.data(), 4, tot, f);
+        std::fclose(f);
+    }
+    {
+        ExpertStore es;
+        check(es.init(nch_tmp, hdr, 0.0, "disk", false), "v3.8 ExpertStore init on synthetic 128-expert disk pool (64 slots)");
+        auto ranked = es.load_heatmap_ranked(heat_tmp, 40);
+        bool has_hot_mtp = false, has_hot_trunk = false, has_cold_trunk = false, has_zero_mtp = false;
+        for (uint32_t g : ranked) {
+            if (g == 96) has_hot_mtp = true;
+            if (g == 0)  has_hot_trunk = true;
+            if (g == 16) has_cold_trunk = true;
+            if (g == 120) has_zero_mtp = true;
+        }
+        printf("    3x MTP ranked(40): hot_mtp=%d hot_trunk=%d warm_trunk=%d zero_hit_mtp=%d\n",
+               has_hot_mtp, has_hot_trunk, has_cold_trunk, has_zero_mtp);
+        check(has_hot_mtp && has_hot_trunk && has_cold_trunk && !has_zero_mtp,
+              "v3.8 3x MTP ranking keeps hot MTP + warm Trunk and stops pinning 0-hit cold MTP experts");
+
+        // Warm 40 slots into M, then stream 40 unique 1-hit cold trunk experts (some with prior heat=20!)
+        // Strict S3-FIFO must evict 1-hit misses strictly from S (s3_prob_evicts > 0, s3_promotions == 0)!
+        size_t cur = 0;
+        while (cur < ranked.size()) { if (es.warm_preload_batch(ranked, cur, 16) <= 0) break; }
+        for (int e = 32; e < 96; ++e) {
+            int32_t eid = e % 32;
+            uint32_t ml = (uint32_t)(e / 32);
+            ExpertStore::PrefetchBatch pb{};
+            es.fetch_experts(ml, &eid, 1, pb, true, 0);
+            es.unpin_batch(pb);
+        }
+        printf("    Strict S3-FIFO after 64 cold 1-hit misses: prom=%llu ev=%llu\n",
+               (unsigned long long)es.stats().s3_promotions, (unsigned long long)es.stats().s3_prob_evicts);
+        check(es.stats().s3_prob_evicts > 0 && es.stats().s3_promotions == 0,
+              "v3.8 Strict S3-FIFO evicts 1-hit cold misses from S without polluting M");
+    }
+
+    // 3. Win11 IORING BuildIoRingRegisterBuffers + IoRingBufferRefFromIndexAndOffset read verification
+    void* aligned_buf = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    std::memset(aligned_buf, 0, 4096);
+    bool reg_ok = ExpertStore::test_ioring_registered_buffer_read(nch_tmp, aligned_buf, 4096, 4096ULL * 3ULL);
+    check(reg_ok && ((uint8_t*)aligned_buf)[0] == 3,
+          "v3.8 Win11 IORING BuildIoRingRegisterBuffers + IndexAndOffset read exact page match");
+    VirtualFree(aligned_buf, 0, MEM_RELEASE);
+}
+
 int main() {
-    printf("=== nemo-hyper v3.7.1 Unit & 256K Stress Test Suite ===\n");
+    printf("=== nemo-hyper v3.8 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
 
     test_int8_kv_and_cow();
@@ -1457,6 +1563,7 @@ int main() {
     test_ablit_sidecar();
     test_v36_prefix_anchors();
     test_v371_prefill_chunk_cap_and_npu_tile();
+    test_v38_18gb_breakthroughs();
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

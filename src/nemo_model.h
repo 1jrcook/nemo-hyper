@@ -611,6 +611,7 @@ public:
             }
         }
 
+        const bool tight_npu_ram = (ram_budget_gb > 0.0 && ram_budget_gb <= 22.0 && npu_min_m <= 1);
         if (enable_npu && npu.init(npu_dir, npu_min_m)) {
             auto qmat_q8 = [&](const Q8Mat& m) {
                 if (m.qs) npu.queue_q8_soa(m.qs, m.d, m.rows, m.cols);
@@ -618,18 +619,38 @@ public:
             auto qmat_q4 = [&](const Q8Mat& m) {
                 if (m.qs) npu.queue_q4_0_from_q8_soa(m.qs, m.d, m.rows, m.cols);
             };
-            for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
-                const auto& b = blocks[bid];
-                qmat_q8(b.attn_q); qmat_q8(b.attn_k); qmat_q8(b.attn_v); qmat_q8(b.attn_out);
-                if (b.meta.is_gdp) qmat_q8(b.attn_gate);
-            }
-            for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
-                const auto& b = blocks[bid];
-                if (b.meta.ffn_type == FFN_DENSE) { qmat_q4(b.ffn_up); qmat_q4(b.ffn_down); }
-            }
-            for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
-                const auto& b = blocks[bid];
-                if (b.meta.ffn_type == FFN_MOE) { qmat_q4(b.ffn_up_shexp); qmat_q4(b.ffn_down_shexp); }
+            if (tight_npu_ram) {
+                // v3.8 Tight-RAM Zero-Loss HTP0 Packing (18-22 GB):
+                //   - Upload ONLY decode-active matrices: 28 MoE Mixers (Q8_0, 1.48 GB) + 12 Non-MoE V/Gate (Q8_0, 0.24 GB)
+                //     + 28 MoE Shared Experts in EXACT Q8_0 (0.75 GB — HIGHER precision than Q4_0!)
+                //   - Skip decode-unused 40 attn_out (0.35 GB), 4 Dense MLPs (0.17 GB), 12 Non-MoE Q/K (0.51 GB)
+                //   - MEM_DECOMMIT CPU copies of all 28 MoE Mixers + 28 MoE Shared Experts -> +1.16 GB (+347 hot experts!)
+                for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
+                    const auto& b = blocks[bid];
+                    if (b.meta.ffn_type == FFN_MOE) {
+                        qmat_q8(b.attn_q); qmat_q8(b.attn_k); qmat_q8(b.attn_v);
+                        if (b.meta.is_gdp) qmat_q8(b.attn_gate);
+                        qmat_q8(b.ffn_up_shexp);
+                        qmat_q8(b.ffn_down_shexp);
+                    } else if (b.meta.is_gdp) {
+                        qmat_q8(b.attn_v);
+                        qmat_q8(b.attn_gate);
+                    }
+                }
+            } else {
+                for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
+                    const auto& b = blocks[bid];
+                    qmat_q8(b.attn_q); qmat_q8(b.attn_k); qmat_q8(b.attn_v); qmat_q8(b.attn_out);
+                    if (b.meta.is_gdp) qmat_q8(b.attn_gate);
+                }
+                for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
+                    const auto& b = blocks[bid];
+                    if (b.meta.ffn_type == FFN_DENSE) { qmat_q4(b.ffn_up); qmat_q4(b.ffn_down); }
+                }
+                for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
+                    const auto& b = blocks[bid];
+                    if (b.meta.ffn_type == FFN_MOE) { qmat_q4(b.ffn_up_shexp); qmat_q4(b.ffn_down_shexp); }
+                }
             }
 
             int pinned = npu.finalize_dense_weights();
@@ -654,7 +675,14 @@ public:
                             if (npu.has_weight(b.attn_v.qs)) decommit_tier0_q8(b.attn_v);
                         }
                     }
-                    b.shexp_npu_only = false;
+                    if (tight_npu_ram && b.meta.ffn_type == FFN_MOE &&
+                        npu.has_weight(b.ffn_up_shexp.qs) && npu.has_weight(b.ffn_down_shexp.qs)) {
+                        decommit_tier0_q8(b.ffn_up_shexp);
+                        decommit_tier0_q8(b.ffn_down_shexp);
+                        b.shexp_npu_only = true;
+                    } else {
+                        b.shexp_npu_only = false;
+                    }
                 }
                 use_npu = true;
             }
@@ -702,9 +730,9 @@ public:
         }
         tier0_q8_ranges_ = std::move(q8_ranges);
 
-        // 4. Init Tier 1/2 Elastic Expert Store FIRST (reserve +0.8 GB when Adreno GPU is active so Windows
-        //    WDDM keeps lm_head 100% resident with ZERO GPUVA paging!), then run live post-load calibration!
-        const double gpu_wddm_reserve = use_gpu ? 0.8 : 0.0;
+        // 4. Init Tier 1/2 Elastic Expert Store FIRST (when lm_head already moved to native UMA Vulkan
+        //    and tier0 copy was MEM_DECOMMIT'd, only 0.25 GB WDDM headroom is needed!).
+        const double gpu_wddm_reserve = use_gpu ? (output_moved_native_vk ? 0.25 : 0.8) : 0.0;
         const double actual_npu_gb    = use_npu ? ((double)npu.uploaded_bytes / 1e9) : 0.0;
         if (!store.init(nch_path, hdr, ram_budget_gb, run_in, use_npu, reclaimed_gb, reserve_extra_gb + gpu_wddm_reserve, actual_npu_gb)) return false;
 
@@ -719,6 +747,7 @@ public:
                 } else {
                     calibrate_q_star(tpool);
                 }
+                if (npu_min_m <= 1) npu.prewarm_decode_batches();
             }
             if (use_gpu) {
                 calibrate_tri_engine(tpool);
@@ -1600,10 +1629,12 @@ public:
     }
 
     // Speculative Cross-Layer Lookahead Router (fires NVMe DMA for bid+1 a full block early!)
-    void launch_next_block_lookahead(ThreadPool& pool, uint32_t next_bid, int M, Scratch& sc) {
-        if (!enable_lookahead || store.full_in_ram() || M > 8 || next_bid >= hdr.cfg.n_blocks) return;
+    // Returns true if launched (or nothing needed), false if Bank 2 still busy with prior block's lookahead.
+    bool launch_next_block_lookahead(ThreadPool& pool, uint32_t next_bid, int M, Scratch& sc) {
+        if (!enable_lookahead || store.full_in_ram() || M > 8 || next_bid >= hdr.cfg.n_blocks) return true;
         const auto& nb = blocks[next_bid];
-        if (nb.meta.ffn_type != FFN_MOE || nb.meta.moe_idx < 0) return;
+        if (nb.meta.ffn_type != FFN_MOE || nb.meta.moe_idx < 0) return true;
+        if (store.lookahead_busy_poll()) return false;
 
         const float eps = hdr.cfg.rms_eps;
         float32x4_t w0 = vdupq_n_f32(nb.hc_moe_read[0]);
@@ -1651,7 +1682,7 @@ public:
             return best_sc[a] > best_sc[b];
         });
         int n_pred = std::min(n_uniq, 12);
-        store.begin_lookahead((uint32_t)nb.meta.moe_idx, uniq_eids, n_pred);
+        return store.begin_lookahead((uint32_t)nb.meta.moe_idx, uniq_eids, n_pred, 6);
     }
 
     void routed_moe_prepare_latent(
@@ -2238,6 +2269,30 @@ public:
                     alpha_beta_done = true;
                     auto tw0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
                     if (prof.enabled) prof.routed_exp_ms += t_ms(te0, tw0);
+                    // v3.8: Overlap newly landed Phase-B NVMe experts (+ latent_up) behind dead npu_wait!
+                    if (npu_inflight && !routed_done_early) {
+                        int rdy_wi[ExpertStore::MAX_IO];
+                        while (npu.is_async_busy() && (pf_batch.n_pending > 0 || pf_batch.has_lookahead_dep)) {
+                            int nr = store.poll_ready_subset(pf_batch, rdy_wi);
+                            if (nr > 0) {
+                                auto tov0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
+                                run_ready_expert_subset(pool, sc.route, pf_batch, 0, rdy_wi, nr, M, sc);
+                                if (pf_batch.n_pending == 0 && !pf_batch.has_lookahead_dep && sc.route.n_unique <= sc.route.prefetched_cnt) {
+                                    store.unpin_batch(pf_batch);
+                                    routed_moe_finalize_up(pool, b, M, sc, sc.routed_out.data());
+                                    routed_done_early = true;
+                                }
+                                if (prof.enabled) {
+                                    double ov_ms = t_ms(tov0, t_now());
+                                    prof.routed_exp_ms += ov_ms;
+                                    prof.npu_wait_ms   -= ov_ms;
+                                }
+                                if (routed_done_early) break;
+                            } else {
+                                YieldProcessor();
+                            }
+                        }
+                    }
                     did_npu_quad = gpu_inflight
                         ? gpu.wait_and_copy_gdp_quad(sc.gdp_q.data(), sc.gdp_k.data(), sc.gdp_v.data(), sc.gdp_gate.data(), M)
                         : npu.wait_async();
@@ -2574,6 +2629,29 @@ public:
                     routed_latent_ready = true;
                     auto tw0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
                     if (prof.enabled) prof.routed_exp_ms += t_ms(te0, tw0);
+                    if (!routed_done_early) {
+                        int rdy_wi[ExpertStore::MAX_IO];
+                        while (npu.is_async_busy() && (pf_batch.n_pending > 0 || pf_batch.has_lookahead_dep)) {
+                            int nr = store.poll_ready_subset(pf_batch, rdy_wi);
+                            if (nr > 0) {
+                                auto tov0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
+                                run_ready_expert_subset(pool, sc.route, pf_batch, 0, rdy_wi, nr, M, sc);
+                                if (pf_batch.n_pending == 0 && !pf_batch.has_lookahead_dep && sc.route.n_unique <= sc.route.prefetched_cnt) {
+                                    store.unpin_batch(pf_batch);
+                                    routed_moe_finalize_up(pool, b, M, sc, sc.routed_out.data());
+                                    routed_done_early = true;
+                                }
+                                if (prof.enabled) {
+                                    double ov_ms = t_ms(tov0, t_now());
+                                    prof.routed_exp_ms += ov_ms;
+                                    prof.npu_wait_ms   -= ov_ms;
+                                }
+                                if (routed_done_early) break;
+                            } else {
+                                YieldProcessor();
+                            }
+                        }
+                    }
                     did_npu_qkv = npu.wait_async();
                     if (prof.enabled) prof.npu_wait_ms += t_ms(tw0, t_now());
                 } else if (use_npu && (!has_moe ? (M >= npu_sync_min_m) : true) && npu.has_weight(b.attn_q.qs)) {
@@ -2691,7 +2769,7 @@ public:
                                              std::max(0, sc.route.n_unique - sc.route.prefetched_cnt);
                     lookahead_miss_ewma = lookahead_miss_ewma * 0.90 + (double)layer_misses * 0.10;
                     const bool heavy_phase_b = !routed_done_early &&
-                                               (pf_batch.n_pending >= 2 || sc.route.n_unique > sc.route.prefetched_cnt);
+                                               (pf_batch.n_pending >= 1 || pf_batch.has_lookahead_dep || sc.route.n_unique > sc.route.prefetched_cnt);
                     bool can_npu_shexp = use_npu && (b.shexp_npu_only || heavy_phase_b || M >= npu_sync_min_m) &&
                                          npu.has_weight(b.ffn_up_shexp.qs) && npu.has_weight(b.ffn_down_shexp.qs);
                     bool shexp_inflight = false;
@@ -2706,13 +2784,15 @@ public:
                     bool launched_next_la = false;
                     auto fire_next_la = [&]() {
                         if (want_next_la && !launched_next_la) {
-                            launched_next_la = true;
-                            launch_next_block_lookahead(pool, bid + 1, M, sc);
+                            if (launch_next_block_lookahead(pool, bid + 1, M, sc)) {
+                                launched_next_la = true;
+                            }
                         }
                     };
 
                     // While HTP0 computes Shared Expert (or before CPU Shared Expert), finish Phase B routed MoE
-                    // via Streaming CQE-Driven execution and fire bid+1 lookahead the instant bid's I/O drains!
+                    // via Streaming CQE-Driven execution and fire bid+1 lookahead the instant bid's bank-0 I/O drains
+                    // (keeps 100% exclusive NVMe queue for bid's critical-path reads while overlapping bid+1 DMA!).
                     if (!routed_done_early) {
                         auto te0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
                         routed_moe_phase_b_finish(pool, b, sc.shortcut.data(), M, sc, sc.route, pf_batch,
@@ -2728,7 +2808,9 @@ public:
                     if (shexp_inflight) {
                         did_sh_npu = npu.wait_async();
                     }
-                    if (!did_sh_npu && !b.shexp_npu_only) {
+                    if (!did_sh_npu) {
+                        ensure_cpu_committed(b.ffn_up_shexp);
+                        ensure_cpu_committed(b.ffn_down_shexp);
                         for (int m = 0; m < M; ++m) {
                             quantize_f32_to_q8(sc.cur.data() + (size_t)m * 3072,
                                                sc.qx_3072.data() + (size_t)m * 3072,
@@ -2822,26 +2904,48 @@ public:
 
     // Tri-Engine Concurrent CPU + Adreno X2-90 Q8_SOA GEMM helper (0 B copy, cos = 1.0000000!)
     // Splits rows [0..cpu_rows) on Oryon CPU || [cpu_rows..W.rows) on Adreno X2-90 simultaneously!
+    // v3.8 Self-Healing WDDM Watchdog: if Windows display-sleep / GPU contention stalls Adreno >16-22ms
+    // (vs ~5.8ms pure Oryon CPU), automatically falls back to CPU for 64 steps and probes cleanly!
     void matmul_q8_tri(ThreadPool& pool, const Q8Mat& W, const int8_t* qx, const float* sx,
                        float* out, int M, int gpu_pct, int rows_limit = 0)
     {
         const int nrows = (rows_limit > 0 && rows_limit <= W.rows) ? rows_limit : W.rows;
         if (use_gpu && gpu_pct > 0 && M >= 1 && M <= 4 && nrows >= 65536 && gpu.has_q8(W.qs)) {
-            int gpu_rows = ((nrows * gpu_pct) / 100) & ~127;
-            if (gpu_rows >= 256 && gpu_rows < nrows) {
-                int cpu_rows = nrows - gpu_rows;
-                if (gpu.start_async_q8(W.qs, qx, sx, cpu_rows, gpu_rows, W.cols, M, nrows)) {
-                    if (M == 1) {
-                        pool.parallel_for(cpu_rows, [&](int r0, int r1, int) {
-                            gemv_q8_soa_range(W.qs, W.d, qx, sx, out, r0, r1, W.cols);
-                        }, 128);
-                    } else {
-                        pool.parallel_for(cpu_rows, [&](int r0, int r1, int) {
-                            gemm_q8_soa_i8mm_range(W.qs, W.d, qx, sx, out, r0, r1, nrows, W.cols, M);
-                        }, 128);
+            if (gpu_lm_cooldown_ > 0) {
+                --gpu_lm_cooldown_;
+            } else {
+                int gpu_rows = ((nrows * gpu_pct) / 100) & ~127;
+                if (gpu_rows >= 256 && gpu_rows < nrows) {
+                    int cpu_rows = nrows - gpu_rows;
+                    auto tg0 = std::chrono::steady_clock::now();
+                    if (gpu.start_async_q8(W.qs, qx, sx, cpu_rows, gpu_rows, W.cols, M, nrows)) {
+                        if (M == 1) {
+                            pool.parallel_for(cpu_rows, [&](int r0, int r1, int) {
+                                gemv_q8_soa_range(W.qs, W.d, qx, sx, out, r0, r1, W.cols);
+                            }, 128);
+                        } else {
+                            pool.parallel_for(cpu_rows, [&](int r0, int r1, int) {
+                                gemm_q8_soa_i8mm_range(W.qs, W.d, qx, sx, out, r0, r1, nrows, W.cols, M);
+                            }, 128);
+                        }
+                        gpu.wait_and_copy_q8(out, cpu_rows, gpu_rows, M, nrows);
+                        double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+                        const double stall_thresh = (M == 1) ? 16.0 : 22.0;
+                        if (gms > stall_thresh) {
+                            if (++gpu_lm_stall_streak_ >= 2) {
+                                if (!gpu_lm_stall_logged_) {
+                                    fprintf(stderr, "[gpu-adreno] WDDM/sleep stall detected (%.1f ms) -> auto CPU lm_head fallback (re-probes every 64 steps)\n", gms);
+                                    gpu_lm_stall_logged_ = true;
+                                }
+                                gpu_lm_cooldown_ = 64;
+                                gpu_lm_stall_streak_ = 0;
+                            }
+                        } else {
+                            gpu_lm_stall_streak_ = 0;
+                            gpu_lm_stall_logged_ = false;
+                        }
+                        return;
                     }
-                    gpu.wait_and_copy_q8(out, cpu_rows, gpu_rows, M, nrows);
-                    return;
                 }
             }
         }
@@ -3689,7 +3793,7 @@ public:
                     } else {
                         wide_read_sub(m0, mc, b.hc_ffn_read, b.ffn_norm, sc.cur.data());
                         bool did_sh_npu = false;
-                        if (use_npu && mc >= npu_sync_min_m && npu.has_weight(b.ffn_up_shexp.qs) && npu.has_weight(b.ffn_down_shexp.qs)) {
+                        if (use_npu && (b.shexp_npu_only || mc >= npu_sync_min_m) && npu.has_weight(b.ffn_up_shexp.qs) && npu.has_weight(b.ffn_down_shexp.qs)) {
                             npu.start_async_shared_expert(b.ffn_up_shexp.qs, b.ffn_down_shexp.qs,
                                                           sc.cur.data(), sc.ffn_h.data(), sc.sh_out.data(), mc);
                             for (int lm = 0; lm < mc; ++lm) {
@@ -3714,6 +3818,8 @@ public:
                                           sc.qx_768.data(), sc.sx_768.data(), sc.routed_out.data(), 3072, 768, mc);
                         }
                         if (!did_sh_npu) {
+                            ensure_cpu_committed(b.ffn_up_shexp);
+                            ensure_cpu_committed(b.ffn_down_shexp);
                             for (int lm = 0; lm < mc; ++lm) {
                                 quantize_f32_to_q8(sc.cur.data() + (size_t)lm * 3072,
                                                    sc.qx_3072.data() + (size_t)lm * 3072,
@@ -3965,7 +4071,7 @@ private:
             double t0   = bench_mode(M, 0);
             double t25  = bench_mode(M, 25);
             double t33  = bench_mode(M, 33);
-            double t100 = bench_mode(M, 100);
+            double t100 = (npu.has_weight(b.attn_q.qs) && npu.has_weight(b.attn_k.qs)) ? bench_mode(M, 100) : 1e9;
             // Engage HTP0 25% co-execution whenever competitive (<= 1.01x CPU median) because
             // offloading dense mixers frees Oryon L2/DRAM bandwidth for concurrent MoE experts;
             // promote to 33%/100% whenever strictly faster.
@@ -4031,6 +4137,9 @@ private:
     std::string nch_path_;
     std::unordered_map<const int8_t*, std::pair<uint64_t, uint64_t>> tier0_q8_ranges_;
     mutable std::mutex recommit_mu_;
+    int  gpu_lm_stall_streak_ = 0;
+    int  gpu_lm_cooldown_     = 0;
+    bool gpu_lm_stall_logged_ = false;
 };
 
 } // namespace nch

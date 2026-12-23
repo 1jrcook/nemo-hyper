@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
     if (serve && scfg.ctx_cache_dir.empty() && scfg.heatmap_path.empty()) {
         size_t sep = model_path.find_last_of("\\/");
         if (sep != std::string::npos) {
-            scfg.heatmap_path = model_path.substr(0, sep) + "\\nemo_heat.bin";
+            scfg.heatmap_path = model_path.substr(0, sep) + (scfg.ablit_path.empty() ? "\\nemo_heat.bin" : "\\nemo_heat_ablit.bin");
         }
     }
     if (threads <= 0) {
