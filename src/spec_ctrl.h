@@ -233,6 +233,9 @@ public:
     double   step_ms[4] = { 43.0, 48.0, 53.0, 58.0 };
     uint64_t depth_obs[3] = { 0, 0, 0 };
     uint64_t step_obs[4]  = { 0, 0, 0, 0 };
+    double   ssd_wait_ewma_ = 0.0;
+    bool     steady_high_ssd_ = false;
+    bool     was_steady_ = false;
     mutable uint64_t decide_ticks_ = 0;
 
     std::atomic<uint64_t> mtp_steps{0}, mtp_proposed{0}, mtp_accepted{0};
@@ -298,10 +301,11 @@ public:
         if (mtp_ready) {
             int best_k = 0;
             double best_mtp_rate = best_rate;
+            const double eff_share = steady_high_ssd_ ? 0.28 : token_share;
             for (int k = 1; k <= k_cap; ++k) {
                 double est_ms = (step_obs[k] >= 2)
                     ? step_ms[k]
-                    : (step_ms[0] * (1.0 + token_share * k) + mtp_draft_ms * k);
+                    : (step_ms[0] * (1.0 + eff_share * k) + mtp_draft_ms * k);
                 double rate = expected_tokens_mtp(k) / std::max(5.0, est_ms);
                 if (rate > best_mtp_rate * 1.01) {
                     best_mtp_rate = rate;
@@ -309,8 +313,15 @@ public:
                 }
             }
             if (best_k > 0) {
-                // Lightweight exploration every 24 steps to adapt when prompt switches prose <-> code or power state changes!
-                if ((decide_ticks_ % 24ULL) == 0 && k_cap >= 2) {
+                // Fast calibration on tight-RAM steady-state SSD regimes: once we have >= 2 steps total,
+                // immediately collect 2 observations of K=2 and 2 of K=1 so within 6 steps the online
+                // throughput bandit converges to the exact optimal K (e.g. K=1 at 18-20 GB, K=2/3 at 24-30 GB)!
+                const uint64_t mtp_obs_tot = step_obs[1] + step_obs[2] + step_obs[3];
+                if (steady_high_ssd_ && k_cap >= 2 && mtp_obs_tot >= 2) {
+                    if (k_cap >= 3 && step_obs[2] < 2) best_k = 2;
+                    else if (step_obs[1] < 2) best_k = 1;
+                } else if ((decide_ticks_ % 24ULL) == 0 && k_cap >= 2) {
+                    // Lightweight exploration every 24 steps to adapt when prompt switches prose <-> code or power state changes!
                     int probe_k = (best_k < k_cap) ? (best_k + 1) : (best_k - 1);
                     if (probe_k >= 1 && probe_k <= k_cap) best_k = probe_k;
                 }
@@ -334,11 +345,22 @@ public:
         return best;
     }
 
-    void record_outcome(SpecSource src, int proposed, int accepted, double elapsed_ms, double ssd_wait_ms = 0.0) {
-        // Discount cold-start NVMe stalls (keep 20% steady-state SSD weight) so one-time cache misses
-        // never poison the throughput bandit into disabling MTP K=3!
+    void record_outcome(SpecSource src, int proposed, int accepted, double elapsed_ms,
+                        double ssd_wait_ms = 0.0, bool steady_state = false) {
+        // During initial cold-start warmup, discount transient NVMe fills (20% weight) so one-time misses
+        // don't disable MTP; once RAM cache is full (steady_state), include 85% of real NVMe wait so
+        // the bandit picks the exact wall-clock throughput-maximizing K (1..3) for 18-20 GB budgets!
+        // When RAM cache transitions from cold warmup (empty slots) -> steady-state full cache,
+        // reset step_obs so K=1/2/3 are measured apples-to-apples under true 85% SSD weighting!
+        if (steady_state && !was_steady_) {
+            was_steady_ = true;
+            for (int k = 0; k < 4; ++k) step_obs[k] = 0;
+        }
+        const double ssd_w = steady_state ? 0.85 : 0.20;
+        ssd_wait_ewma_ = (ssd_wait_ewma_ <= 0.0) ? ssd_wait_ms : (ssd_wait_ewma_ * 0.75 + ssd_wait_ms * 0.25);
+        steady_high_ssd_ = steady_state && (ssd_wait_ewma_ > 15.0);
         double eff_ms = (ssd_wait_ms > 0.0 && elapsed_ms > ssd_wait_ms)
-            ? std::max(5.0, (elapsed_ms - ssd_wait_ms) + 0.20 * ssd_wait_ms)
+            ? std::max(5.0, (elapsed_ms - ssd_wait_ms) + ssd_w * ssd_wait_ms)
             : elapsed_ms;
 
         if (src == SpecSource::Mtp) {
@@ -351,14 +373,15 @@ public:
             ewma_trials = ewma_trials * 0.92 + (double)trials;
             mtp_accept_ewma = std::clamp(ewma_succ / std::max(1.0, ewma_trials), 0.10, 0.96);
 
-            // Update per-depth conditional acceptance probabilities!
+            // Update per-depth conditional acceptance probabilities (faster initial alpha for quick convergence!)
             const int lim = std::min(proposed, 3);
             for (int d = 0; d < lim; ++d) {
+                const double ap = (depth_obs[d] < 6) ? 0.25 : 0.10;
                 if (d < accepted) {
-                    p_depth[d] = std::clamp(p_depth[d] * 0.90 + 0.10 * 1.0, 0.05, 0.98);
+                    p_depth[d] = std::clamp(p_depth[d] * (1.0 - ap) + ap * 1.0, 0.05, 0.98);
                     ++depth_obs[d];
                 } else {
-                    p_depth[d] = std::clamp(p_depth[d] * 0.90 + 0.10 * 0.0, 0.05, 0.98);
+                    p_depth[d] = std::clamp(p_depth[d] * (1.0 - ap) + ap * 0.0, 0.05, 0.98);
                     ++depth_obs[d];
                     break; // higher depths were never reached on this step!
                 }
@@ -367,8 +390,9 @@ public:
                 if (step_obs[proposed] == 0) {
                     step_ms[proposed] = eff_ms;
                 } else {
+                    const double am = (step_obs[proposed] < 4) ? 0.45 : 0.15;
                     double clamped = std::clamp(eff_ms, step_ms[proposed] * 0.5, step_ms[proposed] * 1.8);
-                    step_ms[proposed] = step_ms[proposed] * 0.85 + clamped * 0.15;
+                    step_ms[proposed] = step_ms[proposed] * (1.0 - am) + clamped * am;
                 }
                 ++step_obs[proposed];
                 // Keep unobserved step_ms[0] anchored to current power-state / context speed

@@ -68,6 +68,8 @@ public:
         dense_list_.clear();
         qkv_triples_.clear();
         gdp_quads_.clear();
+        gdp_quad_by_q_.clear();
+        qkv_triple_by_q_.clear();
         gdp_vgs_.clear();
         split_v_keys_.clear();
         fused_members_.clear();
@@ -380,6 +382,11 @@ public:
     void register_gdp_quad(const int8_t* q_qs, const int8_t* k_qs, const int8_t* v_qs, const int8_t* g_qs) {
         if (has_weight(q_qs) && has_weight(k_qs) && has_weight(v_qs) && has_weight(g_qs)) {
             gdp_quads_.push_back({ q_qs, k_qs, v_qs, g_qs });
+            const auto& dq = dense_weights_[q_qs];
+            const auto& dk = dense_weights_[k_qs];
+            const auto& dv = dense_weights_[v_qs];
+            const auto& dg = dense_weights_[g_qs];
+            gdp_quad_by_q_[q_qs] = { dq.cols, dq.rows, dk.rows, dv.rows, dg.rows };
             fused_members_.insert(q_qs);
             fused_members_.insert(k_qs);
             fused_members_.insert(v_qs);
@@ -400,6 +407,10 @@ public:
     void register_qkv_triple(const int8_t* q_qs, const int8_t* k_qs, const int8_t* v_qs) {
         if (has_weight(q_qs) && has_weight(k_qs) && has_weight(v_qs)) {
             qkv_triples_.push_back({ q_qs, k_qs, v_qs });
+            const auto& dq = dense_weights_[q_qs];
+            const auto& dk = dense_weights_[k_qs];
+            const auto& dv = dense_weights_[v_qs];
+            qkv_triple_by_q_[q_qs] = { dq.cols, dq.rows, dk.rows, dv.rows };
             fused_members_.insert(q_qs);
             fused_members_.insert(k_qs);
             fused_members_.insert(v_qs);
@@ -435,6 +446,12 @@ public:
         return false;
     }
 
+    // Max activation tile size cached in HTP0 VMEM.
+    // With 2.88 GB dense weights pinned in 3.35 GB VMEM, BatchCache(64) (~266 MB) fits
+    // comfortably alongside M=1/4/8, whereas BatchCache(128) (~532 MB) exceeds free VMEM!
+    // Any M > MAX_CACHED_M is transparently tiled into <= 64-token HTP0 dispatches.
+    static constexpr int MAX_CACHED_M = 64;
+
     static int next_cached_m(int M) {
         if (M <= 1) return 1;
         if (M == 2) return 2;
@@ -443,19 +460,52 @@ public:
         if (M <= 8) return 8;
         // On HTP0 HMX, M=64 (1.28 ms) is as fast as M=16 (1.28 ms) and faster than M=32 (1.37 ms)!
         // Collapsing 9..64 -> 64 eliminates ALL BatchCache(16)/(32) thrashing on arbitrary-length prompts!
-        if (M <= 64) return 64;
-        if (M <= 128) return 128;
+        if (M <= MAX_CACHED_M) return MAX_CACHED_M;
         return 0;
     }
 
     bool matmul_gdp_quad_f32(const int8_t* q_qs, const float* x_f32,
                              float* q_out, float* k_out, float* v_out, float* g_out, int M)
     {
-        if (!ready) return false;
+        if (!ready || M <= 0) return false;
+        auto dit = gdp_quad_by_q_.find(q_qs);
+        if (dit == gdp_quad_by_q_.end()) return false;
+        const GdpQuadDims& dims = dit->second;
+        if (M > MAX_CACHED_M) {
+            for (int off = 0; off < M; off += MAX_CACHED_M) {
+                int sub = std::min(MAX_CACHED_M, M - off);
+                if (!matmul_gdp_quad_f32(q_qs,
+                                         x_f32 + (size_t)off * dims.cols,
+                                         q_out + (size_t)off * dims.q_rows,
+                                         k_out + (size_t)off * dims.k_rows,
+                                         v_out + (size_t)off * dims.v_rows,
+                                         g_out + (size_t)off * dims.g_rows, sub)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         int pm = next_cached_m(M);
         if (pm == 0) return false;
         BatchCache* bc = get_or_build_batch_cache(pm);
-        if (!bc) return false;
+        if (!bc) {
+            if (M > 1) {
+                int tile = (M > 8) ? 8 : ((M > 4) ? 4 : 1);
+                for (int off = 0; off < M; off += tile) {
+                    int sub = std::min(tile, M - off);
+                    if (!matmul_gdp_quad_f32(q_qs,
+                                             x_f32 + (size_t)off * dims.cols,
+                                             q_out + (size_t)off * dims.q_rows,
+                                             k_out + (size_t)off * dims.k_rows,
+                                             v_out + (size_t)off * dims.v_rows,
+                                             g_out + (size_t)off * dims.g_rows, sub)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
         auto it = bc->gdp_graphs.find(q_qs);
         if (it == bc->gdp_graphs.end()) return false;
         const GdpQuadGraph& gg = it->second;
@@ -482,11 +532,43 @@ public:
     bool matmul_qkv_f32(const int8_t* q_qs, const float* x_f32,
                         float* q_out, float* k_out, float* v_out, int M)
     {
-        if (!ready) return false;
+        if (!ready || M <= 0) return false;
+        auto dit = qkv_triple_by_q_.find(q_qs);
+        if (dit == qkv_triple_by_q_.end()) return false;
+        const QkvTripleDims& dims = dit->second;
+        if (M > MAX_CACHED_M) {
+            for (int off = 0; off < M; off += MAX_CACHED_M) {
+                int sub = std::min(MAX_CACHED_M, M - off);
+                if (!matmul_qkv_f32(q_qs,
+                                    x_f32 + (size_t)off * dims.cols,
+                                    q_out + (size_t)off * dims.q_rows,
+                                    k_out + (size_t)off * dims.k_rows,
+                                    v_out + (size_t)off * dims.v_rows, sub)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         int pm = next_cached_m(M);
         if (pm == 0) return false;
         BatchCache* bc = get_or_build_batch_cache(pm);
-        if (!bc) return false;
+        if (!bc) {
+            if (M > 1) {
+                int tile = (M > 8) ? 8 : ((M > 4) ? 4 : 1);
+                for (int off = 0; off < M; off += tile) {
+                    int sub = std::min(tile, M - off);
+                    if (!matmul_qkv_f32(q_qs,
+                                        x_f32 + (size_t)off * dims.cols,
+                                        q_out + (size_t)off * dims.q_rows,
+                                        k_out + (size_t)off * dims.k_rows,
+                                        v_out + (size_t)off * dims.v_rows, sub)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
         auto it = bc->qkv_graphs.find(q_qs);
         if (it == bc->qkv_graphs.end()) return false;
         const QkvGraph& qg = it->second;
@@ -510,14 +592,34 @@ public:
     }
 
     bool matmul_f32(const int8_t* qs_key, const float* x_f32, float* out_f32, int rows, int cols, int M) {
-        if (!ready) return false;
+        if (!ready || M <= 0) return false;
         auto it = dense_weights_.find(qs_key);
         if (it == dense_weights_.end()) return false;
         const DenseWeight& dw = it->second;
 
+        if (M > MAX_CACHED_M) {
+            for (int off = 0; off < M; off += MAX_CACHED_M) {
+                int sub = std::min(MAX_CACHED_M, M - off);
+                if (!matmul_f32(qs_key, x_f32 + (size_t)off * cols, out_f32 + (size_t)off * rows, rows, cols, sub)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         int pm = next_cached_m(M);
         if (pm > 0 && !(pm > 8 && rows > 65536)) {
             BatchCache* bc = get_or_build_batch_cache(pm);
+            if (!bc && M > 1) {
+                int tile = (M > 8) ? 8 : ((M > 4) ? 4 : 1);
+                for (int off = 0; off < M; off += tile) {
+                    int sub = std::min(tile, M - off);
+                    if (!matmul_f32(qs_key, x_f32 + (size_t)off * cols, out_f32 + (size_t)off * rows, rows, cols, sub)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             if (bc) {
                 auto git = bc->graphs.find(qs_key);
                 if (git != bc->graphs.end()) {
@@ -541,7 +643,7 @@ public:
             }
         }
 
-        // One-shot fallback only if M > 64
+        // One-shot fallback only for huge rows > 65536 when M > 8
         ggml_context_t gctx = fn_init_({ 512 * 1024, nullptr, true });
         ggml_tensor_t X  = fn_new_t2d_(gctx, 0, cols, M);
         ggml_tensor_t Y  = fn_mul_mat_(gctx, dw.W, X);
@@ -664,7 +766,7 @@ public:
 
 private:
     static bool is_cached_m(int M) {
-        return M == 1 || M == 2 || M == 3 || M == 4 || M == 6 || M == 8 || M == 16 || M == 32 || M == 64 || M == 128;
+        return M == 1 || M == 2 || M == 3 || M == 4 || M == 6 || M == 8 || M == 16 || M == 32 || M == 64;
     }
 
     struct AsyncJob {
@@ -739,8 +841,10 @@ private:
 
     struct PendingDense { const int8_t* qs; const uint16_t* d; int rows, cols; size_t nbytes; int ggml_type; };
     struct DenseWeight  { const int8_t* qs_key; ggml_tensor_t W; int rows, cols; };
-    struct QkvTriple    { const int8_t *q_qs, *k_qs, *v_qs; };
-    struct GdpQuad      { const int8_t *q_qs, *k_qs, *v_qs, *g_qs; };
+    struct QkvTriple     { const int8_t *q_qs, *k_qs, *v_qs; };
+    struct GdpQuad       { const int8_t *q_qs, *k_qs, *v_qs, *g_qs; };
+    struct QkvTripleDims { int cols, q_rows, k_rows, v_rows; };
+    struct GdpQuadDims   { int cols, q_rows, k_rows, v_rows, g_rows; };
     struct GdpVgPair    { const int8_t *q_qs_key, *v_qs, *g_qs; };
     struct MatGraph     { ggml_tensor_t X, Y; ggml_cgraph_t gf; };
     struct QkvGraph     { ggml_tensor_t X, Yq, Yk, Yv; ggml_cgraph_t gf; int cols, q_rows, k_rows, v_rows; };
@@ -857,8 +961,17 @@ private:
         }
 
         bc.abuf = fn_alloc_buf_(bc.gctx, buft_);
+        if (!bc.abuf && !batch_cache_.empty()) {
+            // Reclaim all cached activation VMEM buffers and retry once before tiling down!
+            for (auto& kv : batch_cache_) {
+                if (kv.second.abuf) fn_buf_free_(kv.second.abuf);
+                if (kv.second.gctx) fn_free_ctx_(kv.second.gctx);
+            }
+            batch_cache_.clear();
+            bc.abuf = fn_alloc_buf_(bc.gctx, buft_);
+        }
         if (!bc.abuf) {
-            fprintf(stderr, "[npu-htp] WARNING: BatchCache alloc failed for M=%d\n", M);
+            fprintf(stderr, "[npu-htp] WARNING: BatchCache alloc failed for M=%d (will tile down on HTP0)\n", M);
             fn_free_ctx_(bc.gctx);
             return nullptr;
         }
@@ -902,6 +1015,8 @@ private:
     std::vector<DenseWeight>   dense_list_;
     std::vector<QkvTriple>     qkv_triples_;
     std::vector<GdpQuad>       gdp_quads_;
+    std::unordered_map<const int8_t*, QkvTripleDims> qkv_triple_by_q_;
+    std::unordered_map<const int8_t*, GdpQuadDims>   gdp_quad_by_q_;
     std::vector<GdpVgPair>     gdp_vgs_;
     std::unordered_set<const int8_t*> fused_members_;
     std::unordered_set<const int8_t*> split_v_keys_;

@@ -60,6 +60,7 @@ struct ServerConfig {
     size_t      prefix_cache_mb       = 512;   // Shared CoW PrefixStore RAM budget (leaves max RAM for hot MoE experts!)
     size_t      prefix_min_free_mb    = 1536;  // Free-RAM safety floor (evicts older prefixes BEFORE trimming hot experts!)
     std::string ctx_cache_dir;                 // Optional NVMe `.nchctx` disk context cache directory
+    std::string heatmap_path;                  // Optional explicit nemo_heat.bin path (auto-defaulted in --serve!)
     double      ctx_cache_gb          = 12.0;  // Max disk cache LRU size in GB
     int         mtp_shortlist         = 17384; // 1000 special + top 16384 BPE ranks
     std::string spec_mode             = "auto";
@@ -500,7 +501,13 @@ public:
             return false;
         }
 
-        prefix_store.max_bytes      = cfg.prefix_cache_mb * (1024ULL * 1024ULL);
+        // When disk .nchctx cache is enabled on tight 18-22 GB budgets, cap RAM PrefixStore at 192 MB
+        // so spilled checkpoints stay warm on NVMe while preserving +320 MB (+96 hot experts) of RAM!
+        size_t eff_prefix_mb = cfg.prefix_cache_mb;
+        if (!cfg.ctx_cache_dir.empty() && ram_budget_gb > 0.0 && ram_budget_gb <= 22.0 && eff_prefix_mb == 512) {
+            eff_prefix_mb = 192;
+        }
+        prefix_store.max_bytes      = eff_prefix_mb * (1024ULL * 1024ULL);
         prefix_store.min_free_bytes = cfg.prefix_min_free_mb * (1024ULL * 1024ULL);
         if (!cfg.ctx_cache_dir.empty()) {
             std::string pdir = cfg.ctx_cache_dir;
@@ -510,7 +517,9 @@ public:
                 pdir += hbuf;
             }
             prefix_store.configure_disk_cache(pdir, cfg.ctx_cache_gb);
-            heatmap_path_ = cfg.ctx_cache_dir + "\\nemo_heat.bin";
+            heatmap_path_ = cfg.heatmap_path.empty() ? (cfg.ctx_cache_dir + "\\nemo_heat.bin") : cfg.heatmap_path;
+        } else if (!cfg.heatmap_path.empty()) {
+            heatmap_path_ = cfg.heatmap_path;
         }
         if (!model.store.full_in_ram() && run_in != "disk") {
             warm_ranked_ = model.store.load_heatmap_ranked(heatmap_path_);
@@ -800,10 +809,14 @@ public:
                 int anc = find_system_anchor_in_range(prompt, 64, chunk - 1);
                 if (anc > 0 && (total_p - anc) >= 64) chunk = anc;
             }
+            bool run_macro = (do_macro && chunk >= 512);
+            if (!run_macro && chunk > model.prefill_chunk) {
+                chunk = std::min(model.prefill_chunk, rem);
+            }
             bool is_last_chunk = (rem_start + chunk == total_p);
             chunk_h.resize((size_t)chunk * 3072);
 
-            if (do_macro && chunk >= 512) {
+            if (run_macro) {
                 used_macro = true;
                 model.forward_prefill_macro(*pool, state, scratch,
                                             prompt.data() + rem_start, chunk,
@@ -929,7 +942,7 @@ public:
                                     logits.data(), 1, h_last.data(), false, true, vis);
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
                 double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
-                spec_ctrl.record_outcome(SpecSource::None, 0, 0, ms, ssd_d);
+                spec_ctrl.record_outcome(SpecSource::None, 0, 0, ms, ssd_d, model.store.empty_slot_estimate() == 0);
                 next_tok = hit_think_cap ? TekkenTokenizer::TOK_THINK_END
                                          : sampler.sample(logits.data(), V, req.sample, ctx_tokens);
                 alive = emit_token(next_tok);
@@ -993,7 +1006,7 @@ public:
                 double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
                 gm.spec_proposed += K;
                 gm.spec_accepted += n_accepted;
-                spec_ctrl.record_outcome(dec.source, K, n_accepted, ms, ssd_d);
+                spec_ctrl.record_outcome(dec.source, K, n_accepted, ms, ssd_d, model.store.empty_slot_estimate() == 0);
                 if (dec.source == SpecSource::Lookup) {
                     suffix_cache.observe(K, n_accepted, prop.window, prop.from_history);
                 }
@@ -1098,6 +1111,35 @@ public:
             }
         }
         return chunk;
+    }
+
+    // Plan one single-slot prefill step cleanly:
+    //   - Runs FreeToken Macro-Prefill (`run_macro=true`, SUB_M=64) when `do_macro && chunk >= 512`.
+    //   - Whenever a system anchor (`[SYSTEM_PROMPT_END]`/`[/MODEL_SETTINGS]`) or `[/INST][THINK]`
+    //     boundary trims a macro chunk below 512, re-clamps strictly to `batch_cap` (<= prefill_chunk)
+    //     so `forward_batch` NEVER receives an oversized M > prefill_chunk while still landing
+    //     on the exact semantic anchor on the subsequent chunk!
+    struct SinglePrefillPlan {
+        int  chunk     = 0;
+        bool run_macro = false;
+    };
+    static SinglePrefillPlan plan_single_prefill_chunk(
+        const InferenceSlot& sl, const std::vector<int32_t>& prompt,
+        int macro_prefill_m, int prefill_chunk, int interleaved_chunk, bool interleaved)
+    {
+        const int total_p = (int)prompt.size();
+        const int rem = std::max(0, total_p - sl.pf_cursor);
+        if (rem <= 0) return { 0, false };
+        const int batch_cap = std::max(1, interleaved ? std::min(prefill_chunk, interleaved_chunk) : prefill_chunk);
+        const bool do_macro = (!interleaved && macro_prefill_m >= 512 && rem >= 512);
+        const int max_chunk = do_macro ? macro_prefill_m : batch_cap;
+        int chunk = adjust_prefill_chunk(sl, prompt, std::min(max_chunk, rem));
+        const bool run_macro = (do_macro && chunk >= 512);
+        if (!run_macro && chunk > batch_cap) {
+            chunk = adjust_prefill_chunk(sl, prompt, std::min(batch_cap, rem));
+            if (chunk > batch_cap) chunk = batch_cap;
+        }
+        return { chunk, run_macro };
     }
 
 private:
@@ -1542,18 +1584,17 @@ private:
         auto& r = *sl.req;
         const auto& prompt = r.gen.prompt_tokens;
         const int total_p = (int)prompt.size();
-        const int rem = total_p - sl.pf_cursor;
-        const bool do_macro = (!interleaved && model.macro_prefill_m >= 512 && rem >= 512);
-        const int max_chunk = do_macro ? model.macro_prefill_m
-                                       : (interleaved ? std::min(model.prefill_chunk, cfg.interleaved_chunk) : model.prefill_chunk);
-        int chunk = adjust_prefill_chunk(sl, prompt, std::min(max_chunk, rem));
+        const SinglePrefillPlan plan = plan_single_prefill_chunk(
+            sl, prompt, model.macro_prefill_m, model.prefill_chunk, cfg.interleaved_chunk, interleaved);
+        const int chunk = plan.chunk;
+        if (chunk <= 0) return;
         const bool is_last = (sl.pf_cursor + chunk == total_p);
         const VisEmbLookup* vis = r.gen.vis_lookup.by_id.empty() ? nullptr : &r.gen.vis_lookup;
 
         std::vector<float> chunk_h((size_t)chunk * 3072);
         sl.ensure_logits(1, (int)model.hdr.cfg.vocab_size);
 
-        if (do_macro && chunk >= 512) {
+        if (plan.run_macro) {
             model.forward_prefill_macro(*pool, *sl.state, scratch,
                                         prompt.data() + sl.pf_cursor, chunk,
                                         is_last ? sl.logits.data() : nullptr,
@@ -1845,7 +1886,7 @@ private:
                 sl.fed_tokens.push_back(sl.next_tok);
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
                 double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
-                spec_ctrl.record_outcome(SpecSource::None, 0, 0, ms, ssd_d);
+                spec_ctrl.record_outcome(SpecSource::None, 0, 0, ms, ssd_d, model.store.empty_slot_estimate() == 0);
                 if (mixed_with_pf) sched_dec_ms_ += ms;
 
                 sl.next_tok = hit_think ? TekkenTokenizer::TOK_THINK_END
@@ -1912,7 +1953,7 @@ private:
                 double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
                 sl.spec_proposed += K;
                 sl.spec_accepted += n_acc;
-                spec_ctrl.record_outcome(dec.source, K, n_acc, ms, ssd_d);
+                spec_ctrl.record_outcome(dec.source, K, n_acc, ms, ssd_d, model.store.empty_slot_estimate() == 0);
                 if (dec.source == SpecSource::Lookup) suffix_cache.observe(K, n_acc, prop.window, prop.from_history);
                 if (mixed_with_pf) sched_dec_ms_ += ms;
 
@@ -2531,7 +2572,7 @@ private:
                 "\",\"slots\":" + std::to_string(eng.cfg.max_slots) +
                 ",\"slots_active\":" + std::to_string(eng.active_slot_count()) +
                 ",\"parked\":" + std::string(eng.is_parked() ? "true" : "false") +
-                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"3.6\"}";
+                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"3.7.1\"}";
             net_send_json(cs, 200, body_j);
             return;
         }

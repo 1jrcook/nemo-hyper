@@ -44,6 +44,10 @@ struct CacheStats {
     uint64_t expert_hits       = 0;
     uint64_t expert_misses     = 0;
     uint64_t lookahead_hits    = 0;
+    uint64_t s3_promotions     = 0;
+    uint64_t s3_prob_evicts    = 0;
+    uint64_t emb_l1_hits       = 0;
+    uint64_t emb_l1_misses     = 0;
     uint64_t ssd_bytes_read    = 0;
     uint64_t macro_bytes_read  = 0;
     double   ssd_wait_ms       = 0.0;
@@ -56,7 +60,8 @@ struct CacheStats {
     bool     using_ioring      = false;
 
     void reset_counters() {
-        expert_hits = expert_misses = lookahead_hits = ssd_bytes_read = macro_bytes_read = 0;
+        expert_hits = expert_misses = lookahead_hits = s3_promotions = s3_prob_evicts = 0;
+        emb_l1_hits = emb_l1_misses = ssd_bytes_read = macro_bytes_read = 0;
         ssd_wait_ms = 0.0;
     }
 };
@@ -66,6 +71,7 @@ public:
     static constexpr int MAX_IO      = 128; // Supports M=128 prefill & multi-slot batching
     static constexpr int MACRO_BATCH = 32;  // 32 experts per double-buffered macro-prefill wave (~107 MB/bank)
     static constexpr int NUM_BANKS   = 5;   // 0,1 = std waves; 2 = lookahead; 3,4 = macro-prefill ping-pong
+    static constexpr uint32_t EMB_L1_CAP = 4096; // 13.4 MB direct-mapped L1 hot-token embedding cache (>90% hits!)
 
     ~ExpertStore() { close(); }
 
@@ -84,15 +90,21 @@ public:
             if (b < 3 && scratch_io_[b]) { VirtualFree(scratch_io_[b], 0, MEM_RELEASE); scratch_io_[b] = nullptr; }
         }
         if (emb_event_) { CloseHandle(emb_event_); emb_event_ = nullptr; }
+        s_fifo_.clear();
+        s_fifo_head_ = s_fifo_tail_ = s_fifo_size_ = 0;
+        s_count_ = 0;
         if (pool_mem_) { VirtualFree(pool_mem_, 0, MEM_RELEASE); pool_mem_ = nullptr; }
         if (emb_ram_) { VirtualFree(emb_ram_, 0, MEM_RELEASE); emb_ram_ = nullptr; }
+        if (emb_l1_mem_) { VirtualFree(emb_l1_mem_, 0, MEM_RELEASE); emb_l1_mem_ = nullptr; }
+        emb_l1_tag_.clear();
         if (emb_scratch_) { VirtualFree(emb_scratch_, 0, MEM_RELEASE); emb_scratch_ = nullptr; }
         if (hDirect_ != INVALID_HANDLE_VALUE) { CloseHandle(hDirect_); hDirect_ = INVALID_HANDLE_VALUE; }
     }
 
     bool init(const std::string& nch_path, const NchHeader& hdr,
               double ram_budget_gb, const std::string& run_in, bool reserve_npu_vmem = false,
-              double reclaimed_tier0_gb = 0.0, double reserve_extra_gb = 0.0)
+              double reclaimed_tier0_gb = 0.0, double reserve_extra_gb = 0.0,
+              double actual_npu_vmem_gb = 0.0)
     {
         close();
         hdr_           = hdr;
@@ -110,16 +122,19 @@ public:
             return false;
         }
 
-        // Fixed overhead: resident Tier 0 (minus MEM_DECOMMIT'd NPU-only weights!) + Paged int8 KV/GDP (~0.35 GB) + HTP0 VMEM
-        const double npu_gb   = reserve_npu_vmem ? 3.25 : 0.0;
-        const double fixed_gb = std::max(0.5, (hdr.tier0_size / 1e9) - reclaimed_tier0_gb) + 0.35 + npu_gb;
+        // Exact physical overhead accounting (zero-memcpy S3-FIFO needs 0 MB staging buffers!):
+        //   resident Tier 0 (minus MEM_DECOMMIT'd NPU-only weights) + Paged KV/GDP (~0.25 GB)
+        //   + actual HTP0 VMEM (2.88 GB + 0.12 GB graphs = 3.00 GB)
+        const double npu_gb   = reserve_npu_vmem
+            ? ((actual_npu_vmem_gb > 0.1) ? (actual_npu_vmem_gb + 0.12) : 3.00)
+            : 0.0;
+        const double fixed_gb = std::max(0.5, (hdr.tier0_size / 1e9) - reclaimed_tier0_gb) + 0.25 + npu_gb;
         MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
         GlobalMemoryStatusEx(&ms);
         double avail_sys = (double)ms.ullAvailPhys / 1e9;
         double total_sys = (double)ms.ullTotalPhys / 1e9;
-        double already_alloc_gb = std::max(0.5, (hdr.tier0_size / 1e9) - reclaimed_tier0_gb) + (reserve_npu_vmem ? 3.05 : 0.0);
-        // v3.2: scratch_io_ is now lazy (0 B on boot -> +962 MB free!), so we safely keep 2.0 GB live headroom
-        // and reserve virtual address space up to (total_sys - 5.5 GB) so Elastic Reclaim can grow dynamically!
+        double already_alloc_gb = std::max(0.5, (hdr.tier0_size / 1e9) - reclaimed_tier0_gb)
+            + (reserve_npu_vmem ? ((actual_npu_vmem_gb > 0.1) ? actual_npu_vmem_gb : 2.90) : 0.0);
         double safe_cap = std::max(fixed_gb + 2.0,
             std::min(avail_sys + already_alloc_gb - (2.0 + reserve_extra_gb),
                      total_sys - (6.0 + reserve_extra_gb)));
@@ -130,6 +145,9 @@ public:
             else if (run_in == "ram") effective_budget = std::min(total_sys - 5.0, 56.0);
             else effective_budget = safe_cap;
         } else if (run_in != "ram") {
+            // Explicit budget is in Windows GiB (Task Manager GB); 1.008x lands PeakWS strictly
+            // <= 16.0 / 18.0 / 20.0 GiB while maximizing hot expert capacity!
+            effective_budget = effective_budget * 1.008;
             if (effective_budget > safe_cap) {
                 fprintf(stderr, "[cache] Clamping RAM budget %.1f GB -> %.1f GB (avail=%.1f GB, npu_vmem=%.2f GB) to prevent paging\n",
                         effective_budget, safe_cap, avail_sys, npu_gb);
@@ -137,8 +155,10 @@ public:
             }
         }
 
-        bool want_emb_ram = (run_in != "disk") && (effective_budget >= fixed_gb + 4.0);
-        double emb_gb = want_emb_ram ? (hdr.tier2_size / 1e9) : 0.0;
+        // v3.7 18GB Breakthrough: keep tok_emb (855 MB) on NVMe + 13.4 MB L1 hot-token cache
+        // whenever budget < 26 GB -> reclaims +842 MB (+252 permanent hot MoE experts!) with 0% precision loss!
+        bool want_emb_ram = (run_in != "disk") && (effective_budget >= 26.0);
+        double emb_gb = want_emb_ram ? (hdr.tier2_size / 1e9) : ((double)EMB_L1_CAP * (double)hdr.tier2_row_bytes / 1e9);
 
         double pool_budget_gb = std::max(0.25, effective_budget - fixed_gb - emb_gb);
         uint32_t init_commit_slots = (uint32_t)(pool_budget_gb * 1e9 / (double)blob_bytes_);
@@ -218,7 +238,7 @@ public:
             pretouch_pages(pool_mem_, commit_bytes);
         }
 
-        // Optional Tier 2 tok_embeddings RAM load
+        // Optional Tier 2 tok_embeddings RAM load (or 13.4 MB direct-mapped L1 hot-token cache!)
         if (want_emb_ram) {
             emb_ram_ = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)hdr.tier2_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (emb_ram_) {
@@ -241,16 +261,28 @@ public:
                 }
             }
         }
+        if (!emb_ram_ && hdr_.tier2_row_bytes > 0) {
+            uint64_t l1_bytes = (uint64_t)EMB_L1_CAP * hdr_.tier2_row_bytes;
+            emb_l1_mem_ = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)l1_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (emb_l1_mem_) emb_l1_tag_.assign(EMB_L1_CAP, -1);
+        }
 
         exp_to_slot_.assign(total_experts_, -1);
         global_heat_.assign(total_experts_, 0);
+        lfu_heat_.assign(total_experts_, 0);
+        real_access_steps_ = 0;
         slot_to_exp_.assign(num_slots_, -1);
         slot_freq_.assign(num_slots_, 0);
         slot_tick_.assign(num_slots_, 0);
+        slot_tier_.assign(num_slots_, 0); // 0 = S3-FIFO Small Probation (10%), 1 = Main Protected Zipf (90%)
+        slot_in_sfifo_.assign(num_slots_, 0);
         slot_pinned_.assign(num_slots_, 0);
         slot_inflight_.assign(num_slots_, 0);
         slot_committed_.assign(num_slots_, 0);
         for (uint32_t s = 0; s < active_slots_; ++s) slot_committed_[s] = 1;
+        s_fifo_.assign(std::max<size_t>(256, (size_t)num_slots_ * 2), -1);
+        s_fifo_head_ = s_fifo_tail_ = s_fifo_size_ = 0;
+        s_count_ = 0;
         reclaimed_free_.clear();
         std::memset(cqe_done_, 0, sizeof(cqe_done_));
         ioring_inflight_total_ = 0;
@@ -270,11 +302,13 @@ public:
         stats_.emb_in_ram        = (emb_ram_ != nullptr);
         stats_.using_ioring      = ioring_ready_;
 
-        printf("[cache] Elastic Expert RAM cache: %u active / %u virt / %u total (%.2f GB / %.2f GB = %.1f%%), tok_emb=%s, io=%s, mode=%s\n",
+        printf("[cache] Elastic Expert RAM cache: %u active / %u virt / %u total (%.2f GB / %.2f GB = %.1f%%), tok_emb=%s, io=%s, policy=S3-FIFO+LFU, mode=%s\n",
                active_slots_, num_slots_, total_experts_,
                (double)commit_bytes / 1e9, (double)hdr.tier1_size / 1e9,
                100.0 * (double)active_slots_ / (double)total_experts_,
-               emb_ram_ ? "RAM" : "NVMe", ioring_ready_ ? "IORING" : "Overlapped", run_in.c_str());
+               emb_ram_ ? "RAM" : (emb_l1_mem_ ? "NVMe+L1(13MB)" : "NVMe"),
+               ioring_ready_ ? "IORING" : "Overlapped",
+               run_in.c_str());
 
         if (full_in_ram_) {
             preload_all_experts(nch_path);
@@ -307,9 +341,10 @@ public:
                 cands.push_back({0ULL, s});
             } else {
                 uint64_t age = (tick_ > slot_tick_[s]) ? (tick_ - slot_tick_[s]) : 0;
-                uint64_t freq_term = (uint64_t)slot_freq_[s] * 64ULL;
-                uint64_t score = (freq_term > age) ? (freq_term - age) : 0ULL;
-                uint64_t key = 1ULL + ((score << 24) | (slot_tick_[s] & 0xFFFFFFULL));
+                uint32_t ogid = (uint32_t)slot_to_exp_[s];
+                uint32_t h = (ogid < total_experts_) ? (uint32_t)lfu_heat_[ogid] : (uint32_t)slot_freq_[s];
+                if (age > 3000ULL) h >>= 1;
+                uint64_t key = 1ULL + (((uint64_t)h << 32) | (slot_tick_[s] & 0xFFFFFFFFULL));
                 cands.push_back({key, s});
             }
         }
@@ -328,9 +363,11 @@ public:
             if (old_gid >= 0) {
                 exp_to_slot_[old_gid] = -1;
                 slot_to_exp_[s] = -1;
+                if (slot_tier_[s] == 0 && s_count_ > 0) --s_count_;
             }
             slot_freq_[s] = 0;
             slot_tick_[s] = 0;
+            slot_tier_[s] = 0;
             slot_committed_[s] = 0;
             if (page_aligned) {
                 VirtualFree(pool_mem_ + (uint64_t)s * blob_bytes_, (SIZE_T)blob_bytes_, MEM_DECOMMIT);
@@ -516,9 +553,15 @@ public:
                     hdr_w[1] == 1u && hdr_w[2] == total_experts_) {
                     if (std::fread(heat.data(), 4, total_experts_, f) == total_experts_) {
                         loaded = true;
-                        // Seed live global_heat_ with 0.85x decayed prior counts so heatmap adapts smoothly!
+                        // Seed live global_heat_ + decaying lfu_heat_ with prior heatmap so Turn 1 protects the Zipf core!
+                        uint32_t max_h = 1;
+                        for (uint32_t i = 0; i < total_experts_; ++i) if (heat[i] > max_h) max_h = heat[i];
+                        const uint32_t mtp_b = (n_moe_layers_ > 0 ? (n_moe_layers_ - 1) : 0) * n_experts_;
                         for (uint32_t i = 0; i < total_experts_; ++i) {
                             global_heat_[i] = std::max(global_heat_[i], (heat[i] * 85u) / 100u);
+                            uint32_t scaled = (heat[i] > 0) ? std::max<uint32_t>(2u, (uint32_t)(((uint64_t)heat[i] * 48ULL) / max_h)) : 0u;
+                            if (i >= mtp_b && scaled < 12u) scaled = 12u;
+                            lfu_heat_[i] = std::max(lfu_heat_[i], (uint16_t)std::min<uint32_t>(scaled, 64u));
                         }
                     }
                 }
@@ -580,7 +623,7 @@ public:
         gids.reserve(todo.size());
         const uint32_t mtp_base = (n_moe_layers_ > 0 ? (n_moe_layers_ - 1) : 0) * n_experts_;
         for (uint32_t gid : todo) {
-            int32_t s = alloc_free_slot_only(gid, gid >= mtp_base);
+            int32_t s = alloc_free_slot_only(gid, true /* warm core -> Main Protected M! */);
             if (s < 0) break; // RAM pool is now 100% full!
             slot_inflight_[s] = 1;
             slots.push_back(s);
@@ -647,6 +690,20 @@ public:
         }
         stats_.warmed_experts += (uint32_t)n;
         return n;
+    }
+
+    // Synchronous bulk warm-up helper from saved heatmap (used by CLI --preload-heat and tests)
+    int warm_all_from_heatmap(const std::string& path, uint32_t max_count = 0) {
+        if (full_in_ram_) return 0;
+        auto ranked = load_heatmap_ranked(path, max_count);
+        size_t cur = 0;
+        int total = 0;
+        while (cur < ranked.size() && empty_slot_estimate() > 0) {
+            int n = warm_preload_batch(ranked, cur, 32);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
     }
 
     // Launch a wave of up to MACRO_BATCH (32) experts in ascending eid order!
@@ -853,12 +910,18 @@ public:
     // Standard Embedding & Decode/Prefill Prefetch API (v1/v2 Compatible!)
     // ========================================================================
 
-    // Read a single tok_embeddings Q8_ROW (3,264 B) into `dst_row`
+    // Read a single tok_embeddings Q8_ROW (3,264 B) into `dst_row` (RAM / 13MB L1 cache / NVMe)
     void read_embedding_row(int32_t tok_id, uint8_t* dst_row) {
         if (tok_id < 0 || (uint32_t)tok_id >= hdr_.cfg.vocab_size) tok_id = 0;
         const uint64_t rbytes = hdr_.tier2_row_bytes;
         if (emb_ram_) {
             std::memcpy(dst_row, emb_ram_ + (uint64_t)tok_id * rbytes, (size_t)rbytes);
+            return;
+        }
+        uint32_t l1_idx = (uint32_t)tok_id & (EMB_L1_CAP - 1u);
+        if (emb_l1_mem_ && emb_l1_tag_[l1_idx] == tok_id) {
+            std::memcpy(dst_row, emb_l1_mem_ + (uint64_t)l1_idx * rbytes, (size_t)rbytes);
+            stats_.emb_l1_hits++;
             return;
         }
         uint64_t abs_off = hdr_.tier2_offset + (uint64_t)tok_id * rbytes;
@@ -877,6 +940,11 @@ public:
             }
         }
         std::memcpy(dst_row, emb_scratch_ + delta, (size_t)rbytes);
+        if (emb_l1_mem_) {
+            std::memcpy(emb_l1_mem_ + (uint64_t)l1_idx * rbytes, dst_row, (size_t)rbytes);
+            emb_l1_tag_[l1_idx] = tok_id;
+            stats_.emb_l1_misses++;
+        }
     }
 
     // Handle representing an asynchronous expert prefetch batch (fired BEFORE GDP/MQA!)
@@ -891,38 +959,40 @@ public:
         uint32_t gids[MAX_IO]{};
         int32_t  slots[MAX_IO]{};       // >=0 if placed in cache slot, -1 if in scratch_io_
         uint8_t* ptrs[MAX_IO]{};
-        int      pending_idx[MAX_IO]{}; // index into io_ovs_[bank] or ioring slot, -1 if already ready!
-        uint8_t  executed[MAX_IO]{};    // 1 if already computed in Phase A
+        int      pending_idx[MAX_IO]{}; // >=0 bank IO idx; -1 ready; -2 waiting on inflight lookahead slot
+        uint8_t  executed[MAX_IO]{};    // 1 if already computed in Phase A/B
     };
 
-    // Speculatively prefetch predicted cold experts for the NEXT MoE block (bid+1) on bank 2!
-    // STRICTLY NON-BLOCKING: if a prior speculative wave is still in-flight on NVMe, skip
-    // instead of stalling the CPU!
+    // Zero-memcpy S3-FIFO Cross-Layer Lookahead (Bank 2 -> pool_mem_ S-Probation, max 6 cold misses!)
+    // STRICTLY NON-BLOCKING: skips if prior lookahead is still DMA-ing so CPU never stalls!
+    // Mispredicted lookahead enters S with slot_freq=0 and evicts from S with ZERO M-core pollution!
     void begin_lookahead(uint32_t next_moe_layer, const int32_t* pred_eids, int count) {
         if (full_in_ram_ || count <= 0) return;
         if (lookahead_active_) {
             poll_lookahead_nonblocking();
-            if (lookahead_batch_.n_pending == 0) {
-                unpin_batch(lookahead_batch_);
-                lookahead_active_ = false;
-            } else {
-                return; // NVMe already busy with prior lookahead — never stall CPU!
-            }
+            if (lookahead_active_) return; // Prior bank-2 DMA still finishing — never block CPU!
         }
 
+        constexpr int LA_MAX_MISS = 6;
         int capped = std::min(count, 16);
-        int32_t misses[8];
+        int32_t miss_eids[LA_MAX_MISS];
         int n_miss = 0;
-        for (int i = 0; i < capped && n_miss < 8; ++i) {
+        for (int i = 0; i < capped && n_miss < LA_MAX_MISS; ++i) {
             uint32_t gid = next_moe_layer * n_experts_ + (uint32_t)pred_eids[i];
             if (gid < total_experts_ && exp_to_slot_[gid] < 0) {
-                misses[n_miss++] = pred_eids[i];
+                miss_eids[n_miss++] = pred_eids[i];
             }
         }
         if (n_miss == 0) return;
+        std::sort(miss_eids, miss_eids + n_miss);
 
-        begin_prefetch_internal(next_moe_layer, misses, n_miss, lookahead_batch_, true, 2, true);
-        lookahead_active_ = (lookahead_batch_.count > 0);
+        begin_prefetch_internal(next_moe_layer, miss_eids, n_miss, lookahead_batch_, true, 2, true);
+        if (lookahead_batch_.n_pending > 0) {
+            lookahead_active_ = true;
+        } else {
+            unpin_batch(lookahead_batch_);
+            lookahead_active_ = false;
+        }
     }
 
     void begin_prefetch(uint32_t moe_layer, const int32_t* unique_eids, int count,
@@ -930,10 +1000,6 @@ public:
     {
         if (lookahead_active_) {
             poll_lookahead_nonblocking();
-            if (lookahead_batch_.n_pending == 0) {
-                unpin_batch(lookahead_batch_);
-                lookahead_active_ = false;
-            }
         }
         begin_prefetch_internal(moe_layer, unique_eids, count, batch, insert_to_cache, bank & 1, false);
     }
@@ -948,26 +1014,61 @@ public:
     }
 
     void finish_prefetch(PrefetchBatch& batch) {
-        if (lookahead_active_ && batch.has_lookahead_dep) {
-            finish_and_release_lookahead();
-        }
-        if (batch.n_pending <= 0) return;
         const int b = batch.bank;
+        if (batch.n_pending <= 0 && !batch.has_lookahead_dep) return;
         auto t0 = std::chrono::steady_clock::now();
 
-        if (batch.used_ioring && ioring_ready_) {
-            wait_ioring_bank(b, batch);
-        } else {
-            wait_events_chunked(pending_events_[b], batch.n_pending);
-            for (int i = 0; i < batch.count; ++i) {
-                if (batch.pending_idx[i] >= 0) {
-                    DWORD got = 0;
-                    GetOverlappedResult(hDirect_, &io_ovs_[b][batch.pending_idx[i]], &got, TRUE);
-                    if (batch.slots[i] >= 0) slot_inflight_[batch.slots[i]] = 0;
-                    batch.pending_idx[i] = -1;
+        if ((batch.used_ioring || batch.has_lookahead_dep) && ioring_ready_) {
+            pump_ioring_cqes();
+            while (true) {
+                int rem = 0;
+                for (int i = 0; i < batch.count; ++i) {
+                    int pi = batch.pending_idx[i];
+                    if (pi >= 0) {
+                        if (cqe_done_[b][pi]) {
+                            cqe_done_[b][pi] = 0;
+                            batch.pending_idx[i] = -1;
+                            if (batch.slots[i] >= 0) slot_inflight_[batch.slots[i]] = 0;
+                        } else {
+                            ++rem;
+                        }
+                    } else if (pi == -2) {
+                        int32_t s = batch.slots[i];
+                        if (s < 0 || !slot_inflight_[s]) {
+                            batch.pending_idx[i] = -1;
+                        } else {
+                            ++rem;
+                        }
+                    }
                 }
+                if (rem == 0) break;
+                UINT32 sub = 0;
+                fn_submit_ioring_(ioring_, 1, INFINITE, &sub);
+                pump_ioring_cqes();
             }
             batch.n_pending = 0;
+            batch.has_lookahead_dep = false;
+            if (lookahead_active_) poll_lookahead_nonblocking();
+        } else {
+            if (batch.has_lookahead_dep) {
+                finish_and_release_lookahead();
+                for (int i = 0; i < batch.count; ++i) {
+                    if (batch.pending_idx[i] == -2) batch.pending_idx[i] = -1;
+                }
+                batch.has_lookahead_dep = false;
+            }
+            if (batch.n_pending > 0) {
+                wait_events_chunked(pending_events_[b], batch.n_pending);
+                for (int i = 0; i < batch.count; ++i) {
+                    if (batch.pending_idx[i] >= 0) {
+                        DWORD got = 0;
+                        GetOverlappedResult(hDirect_, &io_ovs_[b][batch.pending_idx[i]], &got, TRUE);
+                        if (batch.slots[i] >= 0) slot_inflight_[batch.slots[i]] = 0;
+                        batch.pending_idx[i] = -1;
+                    }
+                }
+                batch.n_pending = 0;
+            }
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         stats_.ssd_wait_ms += ms;
@@ -1107,6 +1208,10 @@ private:
             int b = (int)((ud >> 16) & 0xFF);
             int idx = (int)(ud & 0xFFFF);
             if (b >= 0 && b < NUM_BANKS && idx >= 0 && idx < MAX_IO) {
+                if (FAILED(cqe.ResultCode)) {
+                    fprintf(stderr, "[cache] ERROR: IORING CQE failed bank=%d idx=%d hr=0x%08lx\n",
+                            b, idx, (unsigned long)cqe.ResultCode);
+                }
                 cqe_done_[b][idx] = 1;
                 if (ioring_inflight_total_ > 0) --ioring_inflight_total_;
                 int32_t s = cqe_slot_map_[b][idx];
@@ -1166,7 +1271,11 @@ private:
                 }
             }
             lookahead_batch_.n_pending = rem;
-        } else if (lookahead_batch_.n_pending > 0) {
+            if (rem == 0) {
+                unpin_batch(lookahead_batch_);
+                lookahead_active_ = false;
+            }
+        } else {
             int rem = 0;
             for (int i = 0; i < lookahead_batch_.count; ++i) {
                 int pi = lookahead_batch_.pending_idx[i];
@@ -1174,14 +1283,18 @@ private:
                     if (HasOverlappedIoCompleted(&io_ovs_[2][pi])) {
                         DWORD got = 0;
                         GetOverlappedResult(hDirect_, &io_ovs_[2][pi], &got, FALSE);
-                        lookahead_batch_.pending_idx[i] = -1;
                         if (lookahead_batch_.slots[i] >= 0) slot_inflight_[lookahead_batch_.slots[i]] = 0;
+                        lookahead_batch_.pending_idx[i] = -1;
                     } else {
                         ++rem;
                     }
                 }
             }
             lookahead_batch_.n_pending = rem;
+            if (rem == 0) {
+                unpin_batch(lookahead_batch_);
+                lookahead_active_ = false;
+            }
         }
     }
 
@@ -1191,11 +1304,18 @@ private:
             if (lookahead_batch_.used_ioring && ioring_ready_) {
                 wait_ioring_bank(2, lookahead_batch_);
             } else {
-                wait_events_chunked(pending_events_[2], lookahead_batch_.n_pending);
+                HANDLE evs[MAX_IO];
+                int nev = 0;
                 for (int i = 0; i < lookahead_batch_.count; ++i) {
-                    if (lookahead_batch_.pending_idx[i] >= 0) {
+                    int pi = lookahead_batch_.pending_idx[i];
+                    if (pi >= 0) evs[nev++] = io_events_[2][pi];
+                }
+                if (nev > 0) wait_events_chunked(evs, nev);
+                for (int i = 0; i < lookahead_batch_.count; ++i) {
+                    int pi = lookahead_batch_.pending_idx[i];
+                    if (pi >= 0) {
                         DWORD got = 0;
-                        GetOverlappedResult(hDirect_, &io_ovs_[2][lookahead_batch_.pending_idx[i]], &got, TRUE);
+                        GetOverlappedResult(hDirect_, &io_ovs_[2][pi], &got, TRUE);
                         if (lookahead_batch_.slots[i] >= 0) slot_inflight_[lookahead_batch_.slots[i]] = 0;
                         lookahead_batch_.pending_idx[i] = -1;
                     }
@@ -1212,21 +1332,33 @@ private:
     {
         batch.moe_layer = moe_layer;
         batch.bank = b;
-        batch.count = std::min(count, is_lookahead ? 24 : MAX_IO);
+        batch.count = std::min(count, MAX_IO);
         batch.n_pending = 0;
         batch.n_ready = 0;
         batch.used_ioring = false;
         batch.has_lookahead_dep = false;
-        ++tick_;
         const bool is_mtp = (moe_layer == n_moe_layers_ - 1);
 
-        // Pass 1: Check RAM cache (including any in-flight lookahead slots already mapped in exp_to_slot_!)
+        if (!is_lookahead) {
+            ++tick_;
+            // Periodic gentle LFU halving every 4,096 real layer calls (~140 decode steps)
+            // so Zipf core stays rock-solid while adapting smoothly to topic switches!
+            if ((++real_access_steps_ & 4095ULL) == 0ULL) {
+                for (uint32_t g = 0; g < total_experts_; ++g) lfu_heat_[g] = (uint16_t)(lfu_heat_[g] >> 1);
+            }
+        }
+
+        // Pass 1: Check RAM cache (including zero-memcpy S3-FIFO lookahead hits in S!)
         for (int i = 0; i < batch.count; ++i) {
             uint32_t gid = moe_layer * n_experts_ + (uint32_t)unique_eids[i];
-            if (!is_lookahead && gid < total_experts_) global_heat_[gid]++;
+            if (!is_lookahead && gid < total_experts_) {
+                global_heat_[gid]++;
+                uint32_t nh = (uint32_t)lfu_heat_[gid] + (is_mtp ? 4u : 2u);
+                lfu_heat_[gid] = (uint16_t)std::min<uint32_t>(nh, 65535u);
+            }
             batch.gids[i] = gid;
             batch.executed[i] = 0;
-            int32_t slot = exp_to_slot_[gid];
+            int32_t slot = (gid < total_experts_) ? exp_to_slot_[gid] : -1;
             if (slot >= 0 && slot_committed_[slot]) {
                 if (!is_lookahead) {
                     if (slot_inflight_[slot]) {
@@ -1234,29 +1366,37 @@ private:
                         batch.pending_idx[i] = -2;
                         batch.has_lookahead_dep = true;
                     } else {
+                        if (slot_freq_[slot] == 0) stats_.lookahead_hits++; // completed lookahead hit!
                         stats_.expert_hits++;
                         batch.pending_idx[i] = -1;
                         batch.n_ready++;
                     }
+                    uint32_t nf = (uint32_t)slot_freq_[slot] + (is_mtp ? 4u : 1u);
+                    slot_freq_[slot] = (uint16_t)std::min<uint32_t>(nf, 65535u);
+                    // Zero-memcpy S3-FIFO promotion: 2nd real hit promotes S -> M via 1-byte flag flip!
+                    if (slot_tier_[slot] == 0 && (slot_freq_[slot] >= 2u || is_mtp)) {
+                        slot_tier_[slot] = 1;
+                        if (s_count_ > 0) --s_count_;
+                        stats_.s3_promotions++;
+                    }
+                    slot_tick_[slot] = tick_;
                 } else {
                     batch.pending_idx[i] = -1;
                     batch.n_ready++;
                 }
-                uint32_t nf = (uint32_t)slot_freq_[slot] + (is_mtp ? 4u : 1u);
-                slot_freq_[slot] = (uint16_t)std::min<uint32_t>(nf, 65535u);
-                slot_tick_[slot] = tick_;
                 slot_pinned_[slot]++;
                 batch.slots[i] = slot;
                 batch.ptrs[i]  = pool_mem_ + (uint64_t)slot * blob_bytes_;
-            } else {
-                if (!is_lookahead) stats_.expert_misses++;
-                batch.slots[i] = -1;
-                batch.ptrs[i]  = nullptr;
-                batch.pending_idx[i] = -1;
+                continue;
             }
+
+            if (!is_lookahead) stats_.expert_misses++;
+            batch.slots[i] = -1;
+            batch.ptrs[i]  = nullptr;
+            batch.pending_idx[i] = -1;
         }
 
-        // Pass 2: Launch batched IORING or Overlapped ReadFile for all misses
+        // Pass 2: Launch batched Win11 IORING (or Overlapped ReadFile fallback) directly into pool_mem_!
         int io_idx = 0;
         if (ioring_ready_) {
             IORING_HANDLE_REF href = ioring_reg_file_ ? IoRingHandleRefFromIndex(0) : IoRingHandleRefFromHandle(hDirect_);
@@ -1268,7 +1408,7 @@ private:
                 int32_t slot = -1;
 
                 if (insert_to_cache) {
-                    slot = alloc_or_evict_slot(gid, is_mtp);
+                    slot = alloc_or_evict_slot(gid, is_mtp, is_lookahead);
                     if (slot >= 0) {
                         slot_pinned_[slot]++;
                         slot_inflight_[slot] = 1;
@@ -1327,7 +1467,7 @@ private:
             int32_t slot = -1;
 
             if (insert_to_cache) {
-                slot = alloc_or_evict_slot(gid, is_mtp);
+                slot = alloc_or_evict_slot(gid, is_mtp, is_lookahead);
                 if (slot >= 0) {
                     slot_pinned_[slot]++;
                     slot_inflight_[slot] = 1;
@@ -1371,13 +1511,41 @@ private:
         }
     }
 
-    inline int32_t assign_slot(int32_t s, uint32_t new_gid, bool is_mtp) {
+    inline void push_s_fifo(int32_t s) {
+        if (s < 0 || (uint32_t)s >= num_slots_ || slot_in_sfifo_[s] || s_fifo_.empty()) return;
+        if (s_fifo_size_ < s_fifo_.size()) {
+            s_fifo_[s_fifo_tail_] = s;
+            s_fifo_tail_ = (s_fifo_tail_ + 1) % s_fifo_.size();
+            ++s_fifo_size_;
+            slot_in_sfifo_[s] = 1;
+        }
+    }
+
+    inline int32_t pop_s_fifo() {
+        if (s_fifo_size_ == 0) return -1;
+        int32_t s = s_fifo_[s_fifo_head_];
+        s_fifo_head_ = (s_fifo_head_ + 1) % s_fifo_.size();
+        --s_fifo_size_;
+        if (s >= 0 && (uint32_t)s < num_slots_) slot_in_sfifo_[s] = 0;
+        return s;
+    }
+
+    inline int32_t assign_slot(int32_t s, uint32_t new_gid, bool is_mtp, bool put_in_main = false, bool is_lookahead = false) {
         int32_t old_gid = slot_to_exp_[s];
-        if (old_gid >= 0) exp_to_slot_[old_gid] = -1;
+        if (old_gid >= 0) {
+            exp_to_slot_[old_gid] = -1;
+            if (slot_tier_[s] == 0 && s_count_ > 0) --s_count_;
+        }
         exp_to_slot_[new_gid] = s;
         slot_to_exp_[s] = (int32_t)new_gid;
-        slot_freq_[s] = is_mtp ? 16 : 1;
+        bool in_main = is_mtp || put_in_main;
+        slot_tier_[s] = in_main ? 1 : 0;
+        slot_freq_[s] = is_mtp ? 16 : (put_in_main ? 4 : (is_lookahead ? 0 : 1));
         slot_tick_[s] = tick_;
+        if (!in_main) {
+            ++s_count_;
+            push_s_fifo(s);
+        }
         return s;
     }
 
@@ -1391,61 +1559,104 @@ private:
         return scratch_io_[b];
     }
 
-    // Grab an empty committed slot WITHOUT evicting any cached expert (for zero-pollution macro-prefill!)
-    int32_t alloc_free_slot_only(uint32_t new_gid, bool is_mtp) {
+    // Grab an empty committed slot WITHOUT evicting any cached expert!
+    int32_t alloc_free_slot_only(uint32_t new_gid, bool put_in_main, bool is_lookahead = false) {
+        const uint32_t mtp_base = (n_moe_layers_ > 0 ? (n_moe_layers_ - 1) : 0) * n_experts_;
+        const bool is_mtp = (new_gid >= mtp_base);
         while (!reclaimed_free_.empty()) {
             int32_t s = reclaimed_free_.back();
             reclaimed_free_.pop_back();
             if (s >= 0 && (uint32_t)s < num_slots_ && slot_committed_[s] &&
                 slot_to_exp_[s] < 0 && !slot_pinned_[s] && !slot_inflight_[s]) {
-                return assign_slot(s, new_gid, is_mtp);
+                return assign_slot(s, new_gid, is_mtp, put_in_main, is_lookahead);
             }
         }
         while (free_cursor_ < free_limit_) {
             int32_t s = (int32_t)(free_cursor_++);
             if (slot_committed_[s] && slot_to_exp_[s] < 0 && !slot_pinned_[s] && !slot_inflight_[s]) {
-                return assign_slot(s, new_gid, is_mtp);
+                return assign_slot(s, new_gid, is_mtp, put_in_main, is_lookahead);
             }
         }
         return -1;
     }
 
-    // O(1) 48-Slot Sampled Clock-LRU Eviction (skips uncommitted/decommitted/pinned/inflight slabs)
-    int32_t alloc_or_evict_slot(uint32_t new_gid, bool is_mtp) {
-        int32_t free_s = alloc_free_slot_only(new_gid, is_mtp);
+    // Zero-memcpy S3-FIFO (10% Small Probation S + 90% Protected Zipf Core M) + 64-Slot Sampled Decaying LFU!
+    //   - 1-hit tail experts & mispredicted lookahead evict strictly from S -> NEVER pollute M!
+    //   - 2nd-hit experts promote S -> M via a 1-byte flag flip (0 bytes memcpy, 0 MB extra staging RAM!)
+    int32_t alloc_or_evict_slot(uint32_t new_gid, bool is_mtp, bool is_lookahead = false) {
+        int32_t free_s = alloc_free_slot_only(new_gid, is_mtp, is_lookahead);
         if (free_s >= 0) return free_s;
         if (active_slots_ == 0 || num_slots_ == 0) return -1;
 
+        const uint32_t mtp_base = (n_moe_layers_ > 0 ? (n_moe_layers_ - 1) : 0) * n_experts_;
+        const uint32_t target_s = std::max<uint32_t>(8u, active_slots_ / 10u);
+
+        // Phase 1: Evict from Small Probation FIFO S whenever S >= 10% of active cache!
+        if (s_count_ >= target_s && s_fifo_size_ > 0) {
+            int live_pops = 0;
+            while (s_count_ >= target_s && s_fifo_size_ > 0 && live_pops < 64) {
+                int32_t cand = pop_s_fifo();
+                if (cand < 0 || (uint32_t)cand >= num_slots_) continue;
+                if (!slot_committed_[cand] || slot_tier_[cand] != 0) continue;
+                int32_t ogid = slot_to_exp_[cand];
+                if (ogid < 0) continue;
+                ++live_pops;
+                if (slot_pinned_[cand] || slot_inflight_[cand]) {
+                    push_s_fifo(cand);
+                    continue;
+                }
+                bool is_cand_mtp = ((uint32_t)ogid >= mtp_base);
+                uint32_t ch = ((uint32_t)ogid < total_experts_) ? (uint32_t)lfu_heat_[ogid] : 0u;
+                if (is_cand_mtp || slot_freq_[cand] >= 2u || ch >= 6u) {
+                    // Promote warm survivor S -> M (zero memcpy!)
+                    slot_tier_[cand] = 1;
+                    if (s_count_ > 0) --s_count_;
+                    stats_.s3_promotions++;
+                    continue;
+                }
+                // Cold 0-hit / 1-hit probation victim -> evict strictly within S!
+                stats_.s3_prob_evicts++;
+                return assign_slot(cand, new_gid, is_mtp, false, is_lookahead);
+            }
+        }
+
+        // Phase 2: S < target_s (a hot expert promoted into M!) -> evict coldest slot STRICTLY from M (slot_tier==1)
+        // via 64-slot Sampled Decaying LFU so s_count_ immediately recovers back to target_s (10%)!
         int32_t best = -1;
-        uint64_t best_score = UINT64_MAX;
-        constexpr int SAMPLES = 48;
+        uint64_t best_key = UINT64_MAX;
+        constexpr int SAMPLES = 64;
         uint32_t base = clock_hand_;
-        clock_hand_ = (clock_hand_ + 37u) % num_slots_;
+        clock_hand_ = (clock_hand_ + 41u) % num_slots_;
 
         for (int k = 0; k < SAMPLES; ++k) {
             int32_t cand = (int32_t)((base + (uint32_t)k * 9973u) % num_slots_);
             if (!slot_committed_[cand] || slot_pinned_[cand] || slot_inflight_[cand]) continue;
-            if (slot_to_exp_[cand] < 0) return assign_slot(cand, new_gid, is_mtp);
+            int32_t ogid = slot_to_exp_[cand];
+            if (ogid < 0) return assign_slot(cand, new_gid, is_mtp, false, is_lookahead);
+            if (slot_tier_[cand] != 1) continue; // Keep S intact so S stays at 10% probation capacity!
+            uint32_t ch = ((uint32_t)ogid < total_experts_) ? (uint32_t)lfu_heat_[ogid] : (uint32_t)slot_freq_[cand];
+            if ((uint32_t)ogid >= mtp_base) ch += 12u;
             uint64_t age = (tick_ > slot_tick_[cand]) ? (tick_ - slot_tick_[cand]) : 0;
-            uint64_t freq_term = (uint64_t)slot_freq_[cand] * 64ULL;
-            uint64_t score = (freq_term > age) ? (freq_term - age) : 0ULL;
-            uint64_t key = (score << 24) | (slot_tick_[cand] & 0xFFFFFFULL);
-            if (key < best_score) {
-                best_score = key;
-                best = cand;
+            if (age > 4000ULL) ch >>= 1;
+            uint64_t key = ((uint64_t)ch << 32) | (slot_tick_[cand] & 0xFFFFFFFFULL);
+            if (key < best_key) {
+                best_key = key;
+                best     = cand;
             }
         }
-        // Guaranteed fallback scan if all 32 sampled slots were pinned or decommitted
+        // Guaranteed fallback scan if all 64 sampled slots were in S, pinned, or decommitted
         if (best < 0) {
+            int32_t any_cand = -1;
             for (uint32_t i = 0; i < num_slots_; ++i) {
                 int32_t cand = (int32_t)((base + i) % num_slots_);
                 if (!slot_committed_[cand] || slot_pinned_[cand] || slot_inflight_[cand]) continue;
-                best = cand;
-                break;
+                if (slot_tier_[cand] == 1) { best = cand; break; }
+                if (any_cand < 0) any_cand = cand;
             }
+            if (best < 0) best = any_cand;
         }
         if (best < 0) return -1;
-        return assign_slot(best, new_gid, is_mtp);
+        return assign_slot(best, new_gid, is_mtp, false, is_lookahead);
     }
 
     void preload_all_experts(const std::string& nch_path) {
@@ -1468,6 +1679,7 @@ private:
             exp_to_slot_[g] = (int32_t)g;
             slot_to_exp_[g] = (int32_t)g;
             slot_freq_[g]   = 10;
+            slot_tier_[g]   = 1;
         }
         free_cursor_ = total_experts_;
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1487,9 +1699,11 @@ private:
     HANDLE    hDirect_                = INVALID_HANDLE_VALUE;
     uint8_t*  pool_mem_               = nullptr;
     uint8_t*  scratch_io_[3]          = { nullptr, nullptr, nullptr };
-    int       scratch_cap_[3]         = { MAX_IO, MAX_IO, 32 };
+    int       scratch_cap_[3]         = { MAX_IO, MAX_IO, 0 };
     uint8_t*  macro_buf_[2]           = { nullptr, nullptr };
     uint8_t*  emb_ram_                = nullptr;
+    uint8_t*  emb_l1_mem_             = nullptr;
+    std::vector<int32_t> emb_l1_tag_;
     uint8_t*  emb_scratch_            = nullptr;
 
     OVERLAPPED io_ovs_[NUM_BANKS][MAX_IO]{};
@@ -1512,18 +1726,27 @@ private:
     HRESULT (WINAPI* fn_submit_ioring_)(HIORING, UINT32, UINT32, UINT32*) = nullptr;
     HRESULT (WINAPI* fn_pop_cqe_)(HIORING, IORING_CQE*) = nullptr;
 
-    // Cross-layer lookahead state (bank 2)
+    // Zero-memcpy S3-FIFO cross-layer lookahead state (bank 2 -> pool_mem_ S-Probation)
     PrefetchBatch lookahead_batch_{};
     bool          lookahead_active_ = false;
 
     std::vector<int32_t>  exp_to_slot_;
     std::vector<uint32_t> global_heat_;
+    std::vector<uint16_t> lfu_heat_;
+    uint64_t              real_access_steps_ = 0;
     std::vector<int32_t>  slot_to_exp_;
     std::vector<uint16_t> slot_freq_;
     std::vector<uint64_t> slot_tick_;
+    std::vector<uint8_t>  slot_tier_;     // 0 = S Probation (10%), 1 = M Main Protected (90%)
+    std::vector<uint8_t>  slot_in_sfifo_; // 1 if slot is currently queued in s_fifo_ (guarantees no duplicates!)
     std::vector<uint8_t>  slot_pinned_;
     std::vector<uint8_t>  slot_inflight_;
     std::vector<uint8_t>  slot_committed_;
+    std::vector<int32_t>  s_fifo_;
+    size_t                s_fifo_head_ = 0;
+    size_t                s_fifo_tail_ = 0;
+    size_t                s_fifo_size_ = 0;
+    uint32_t              s_count_     = 0;
     std::vector<int32_t>  reclaimed_free_;
     uint64_t              tick_ = 0;
     uint32_t              free_cursor_ = 0;

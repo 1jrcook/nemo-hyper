@@ -663,6 +663,109 @@ static void test_prefix_disk_bandit_and_elastic() {
           "Elastic ExpertStore MEM_DECOMMIT / MEM_COMMIT + MacroWave IORING read");
     check(heat_saved && ranked.size() >= 8, "v3.1 persistent nemo_heat.bin save/load round-trip");
 
+    // v3.7 Zero-Memcpy S3-FIFO (10% S Probation + 90% M Protected Core) + Decaying LFU + L1 Emb Cache!
+    {
+        // Use 3 MoE layers (layer 0 = trunk core, layer 1 = trunk cold tail, layer 2 = MTP!)
+        std::string synth_nch3 = tmp_dir + "\\synth_v37.nch2";
+        NchHeader hdr3 = hdr;
+        hdr3.cfg.n_moe_layers = 3;
+        hdr3.tier1_size = 192ULL * hdr3.expert_blob_bytes;
+        hdr3.tier2_offset = hdr3.tier1_offset + hdr3.tier1_size;
+        {
+            HANDLE hf3 = CreateFileA(synth_nch3.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            std::vector<uint8_t> zeros3(65536, 0x5A);
+            DWORD wr3 = 0;
+            WriteFile(hf3, zeros3.data(), 4096, &wr3, nullptr);
+            for (int e = 0; e < 192; ++e) {
+                zeros3[0] = (uint8_t)e;
+                WriteFile(hf3, zeros3.data(), 65536, &wr3, nullptr);
+            }
+            WriteFile(hf3, zeros3.data(), 4096, &wr3, nullptr);
+            CloseHandle(hf3);
+        }
+        ExpertStore es2;
+        bool ok2 = es2.init(synth_nch3, hdr3, 0.01, "disk", false, 0.0, 0.0); // 96 slots < 192 experts
+        const int n_core = (int)es2.active_slots();
+        // 1) Load core0 (64 experts) 3x -> promotes to M (90% Protected Zipf Core);
+        //    fill remaining 32 slots with 1-hit cold1 experts -> stay in S Probation!
+        int32_t core0[64];
+        for (int i = 0; i < 64; ++i) core0[i] = i;
+        for (int rep = 0; rep < 3; ++rep) {
+            ExpertStore::PrefetchBatch b{};
+            es2.begin_prefetch(0, core0, 64, b, true, 0);
+            es2.finish_prefetch(b);
+            es2.unpin_batch(b);
+        }
+        int n_core1 = std::max(0, std::min(32, n_core - 64));
+        int32_t core1[32];
+        for (int i = 0; i < n_core1; ++i) core1[i] = 32 + i;
+        if (n_core1 > 0) {
+            ExpertStore::PrefetchBatch b1{};
+            es2.begin_prefetch(1, core1, n_core1, b1, true, 0);
+            es2.finish_prefetch(b1);
+            es2.unpin_batch(b1);
+        }
+        // 2) Stream 8 brand-new 1-hit cold tail experts on TRUNK layer 1 (eids 0..7 -> gids 64..71):
+        //    First 4 come via zero-memcpy S3-FIFO lookahead into S; last 4 evict 1-hit probation slots in S!
+        int32_t cold_eids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        uint64_t ev0 = es2.stats().s3_prob_evicts;
+        {
+            es2.begin_lookahead(1, cold_eids, 4);
+            ExpertStore::PrefetchBatch bc{};
+            es2.begin_prefetch(1, cold_eids, 8, bc, true, 0);
+            es2.finish_prefetch(bc);
+            bool cold_bytes_ok = true;
+            for (int wi = 0; wi < bc.count; ++wi) {
+                if (!bc.ptrs[wi] || bc.ptrs[wi][0] != (uint8_t)(64 + cold_eids[wi])) cold_bytes_ok = false;
+            }
+            es2.unpin_batch(bc);
+            check(ok2 && cold_bytes_ok && es2.stats().lookahead_hits >= 4,
+                  "v3.7 Zero-Memcpy S3-FIFO Lookahead + Prefetch byte-exact");
+        }
+        // Verify core0 (0..63) are STILL 100% RAM-resident in M after cold scan + lookahead!
+        uint64_t hits_before = es2.stats().expert_hits;
+        {
+            ExpertStore::PrefetchBatch bchk{};
+            es2.begin_prefetch(0, core0, 64, bchk, true, 0);
+            es2.finish_prefetch(bchk);
+            es2.unpin_batch(bchk);
+        }
+        uint64_t core_survived = es2.stats().expert_hits - hits_before;
+        // Verify L1 token embedding cache hit on 2nd read
+        uint8_t er1[64]{}, er2[64]{};
+        es2.read_embedding_row(5, er1);
+        es2.read_embedding_row(5, er2);
+        bool emb_l1_ok = (std::memcmp(er1, er2, 64) == 0) && (es2.stats().emb_l1_hits >= 1);
+        printf("    v3.7 S3-FIFO+LFU: core_survived=%llu/64 | la_hits=%llu | s3_prom=%llu | s3_prob_ev=%llu | emb_l1=%s\n",
+               (unsigned long long)core_survived,
+               (unsigned long long)es2.stats().lookahead_hits,
+               (unsigned long long)es2.stats().s3_promotions,
+               (unsigned long long)(es2.stats().s3_prob_evicts - ev0),
+               emb_l1_ok ? "OK" : "FAIL");
+        check(core_survived == 64 && es2.stats().s3_promotions >= 64 && (es2.stats().s3_prob_evicts - ev0) >= 8,
+              "v3.7 S3-FIFO preserves 64/64 hot Zipf core in M while evicting 1-hit tail strictly from S");
+        // Verify overlapping 2-wave prefill (bank 0 + bank 1, insert_to_cache=false) has ZERO buffer clobbering!
+        {
+            int32_t w0_eids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+            int32_t w1_eids[8] = { 8, 9, 10, 11, 12, 13, 14, 15 };
+            ExpertStore::PrefetchBatch bw0{}, bw1{};
+            es2.begin_prefetch(1, w0_eids, 8, bw0, false, 0);
+            es2.begin_prefetch(1, w1_eids, 8, bw1, false, 1);
+            es2.finish_prefetch(bw0);
+            es2.finish_prefetch(bw1);
+            bool w_ok = true;
+            for (int i = 0; i < 8; ++i) {
+                if (!bw0.ptrs[i] || bw0.ptrs[i][0] != (uint8_t)(64 + w0_eids[i])) w_ok = false;
+                if (!bw1.ptrs[i] || bw1.ptrs[i][0] != (uint8_t)(64 + w1_eids[i])) w_ok = false;
+            }
+            es2.unpin_batch(bw0);
+            es2.unpin_batch(bw1);
+            check(w_ok, "v3.7 2-wave concurrent bank0+bank1 prefill (insert=false) zero buffer clobber");
+        }
+        check(emb_l1_ok, "v3.7 13MB direct-mapped L1 token embedding cache hits cleanly");
+        es2.close();
+    }
+
     // Clean up temp files
     WIN32_FIND_DATAA fd{};
     HANDLE hf = FindFirstFileA((tmp_dir + "\\*").c_str(), &fd);
@@ -1262,8 +1365,81 @@ static void test_v36_prefix_anchors() {
     check(hit_inst_2398, "v3.6 captures pre-[THINK][/THINK] anchor at 2398 (enable_thinking=false multi-turn 100% cache hit!)");
 }
 
+// ----------------------------------------------------------------------------
+// 14. v3.7.1 Crash Regression: Today-Page Prefill Plan + HTP0 MAX_CACHED_M=64
+// ----------------------------------------------------------------------------
+static void test_v371_prefill_chunk_cap_and_npu_tile() {
+    printf("\n[14] v3.7.1 Crash Regression: Non-Macro Chunk Cap (<=128) + HTP0 Tile Cap (<=64)\n");
+
+    // 1. Reproduce the exact Aegis OS "Today" page crash trigger:
+    //    total = 5685 tokens, system prompt ends at token 310 (inside [129, 511]!),
+    //    macro_prefill_m = 1024, prefill_chunk = 128.
+    //    Previously: adjust_prefill_chunk trimmed 1024 -> 310 (< 512), fell into forward_batch(M=310),
+    //    next_cached_m(310) returned 0 -> silent NPU miss -> CPU fallback on MEM_DECOMMIT'd MoE attn_q -> 0xc0000005!
+    auto run_plan_sim = [&](int total_toks, int sys_end_idx, bool think_off) {
+        std::vector<int32_t> prompt((size_t)total_toks, 777);
+        if (sys_end_idx > 0 && sys_end_idx < total_toks - 10) {
+            prompt[(size_t)sys_end_idx] = TekkenTokenizer::TOK_SYS_END;
+        }
+        if (think_off) {
+            prompt[(size_t)total_toks - 3] = TekkenTokenizer::TOK_INST_END;
+            prompt[(size_t)total_toks - 2] = TekkenTokenizer::TOK_THINK;
+            prompt[(size_t)total_toks - 1] = TekkenTokenizer::TOK_THINK_END;
+        } else {
+            prompt[(size_t)total_toks - 2] = TekkenTokenizer::TOK_INST_END;
+            prompt[(size_t)total_toks - 1] = TekkenTokenizer::TOK_THINK;
+        }
+        InferenceSlot sl;
+        sl.pf_cursor = 0;
+        sl.sys_anchor_saved = false;
+        bool hit_sys = false;
+        bool max_non_macro_ok = true;
+        int max_non_macro = 0;
+        int steps = 0;
+        while (sl.pf_cursor < total_toks && steps < 200) {
+            auto p = NemoEngine::plan_single_prefill_chunk(sl, prompt, 1024, 128, 32, false);
+            if (p.chunk <= 0) { max_non_macro_ok = false; break; }
+            if (!p.run_macro) {
+                if (p.chunk > 128) max_non_macro_ok = false;
+                if (p.chunk > max_non_macro) max_non_macro = p.chunk;
+            }
+            sl.pf_cursor += p.chunk;
+            if (!sl.sys_anchor_saved && NemoEngine::has_passed_system_anchor(prompt, sl.pf_cursor)) {
+                sl.sys_anchor_saved = true;
+            }
+            if (sys_end_idx > 0 && sl.pf_cursor == sys_end_idx + 1) hit_sys = true;
+            ++steps;
+        }
+        return std::tuple<bool, bool, bool, int>(sl.pf_cursor == total_toks, max_non_macro_ok, hit_sys, max_non_macro);
+    };
+
+    auto [done1, ok1, sys1, max1] = run_plan_sim(5685, 309, false);
+    auto [done2, ok2, sys2, max2] = run_plan_sim(3183, 215, true);
+    auto [done3, ok3, sys3, max3] = run_plan_sim(512,  0,   true);   // 512 trimmed to 510 by [/INST][THINK][/THINK]
+    auto [done4, ok4, sys4, max4] = run_plan_sim(2400, 1500, true);  // >1024-tok system anchor (chunk 2 remainder = 477!)
+    printf("    Today-5685(sys=310): done=%d max_batch=%d sys_hit=%d | Today-3183(sys=216): done=%d max_batch=%d sys_hit=%d\n",
+           done1, max1, sys1, done2, max2, sys2);
+    printf("    Edge-512(think_off): done=%d max_batch=%d | LongSys-2400(sys=1501): done=%d max_batch=%d sys_hit=%d\n",
+           done3, max3, done4, max4, sys4);
+    check(done1 && ok1 && sys1, "v3.7.1 Today-5685 (sys=310): never passes M>128 to forward_batch & hits exact system anchor");
+    check(done2 && ok2 && sys2, "v3.7.1 Today-3183 (sys=216): never passes M>128 to forward_batch & hits exact system anchor");
+    check(done3 && ok3,         "v3.7.1 Edge-512 (think_off -> 510): never passes M>128 to forward_batch");
+    check(done4 && ok4 && sys4, "v3.7.1 LongSys-2400 (chunk2=477): never passes M>128 to forward_batch & hits anchor 1501");
+
+    // 2. Verify HexagonNpu BatchCache tile cap is strictly <= 64 (never allocates OOM 532 MB BatchCache(128)!)
+    check(HexagonNpu::MAX_CACHED_M == 64 &&
+          HexagonNpu::next_cached_m(1) == 1 &&
+          HexagonNpu::next_cached_m(4) == 4 &&
+          HexagonNpu::next_cached_m(8) == 8 &&
+          HexagonNpu::next_cached_m(9) == 64 &&
+          HexagonNpu::next_cached_m(64) == 64 &&
+          HexagonNpu::next_cached_m(65) == 0 &&
+          HexagonNpu::next_cached_m(128) == 0,
+          "v3.7.1 HexagonNpu caps BatchCache strictly at M=64 (tiling M>64 cleanly without 532 MB VMEM OOM)");
+}
+
 int main() {
-    printf("=== nemo-hyper v3.6 Unit & 256K Stress Test Suite ===\n");
+    printf("=== nemo-hyper v3.7.1 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
 
     test_int8_kv_and_cow();
@@ -1280,6 +1456,7 @@ int main() {
 
     test_ablit_sidecar();
     test_v36_prefix_anchors();
+    test_v371_prefill_chunk_cap_and_npu_tile();
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

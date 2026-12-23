@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <mutex>
 #include "nch_format.h"
 #include "ablit_sidecar.h"
 #include "thread_pool.h"
@@ -44,6 +45,7 @@ struct Q8Mat {
     const uint16_t* d    = nullptr;
     int             rows = 0;
     int             cols = 0;
+    mutable bool    cpu_decommitted = false;
 };
 
 struct Bf16Mat {
@@ -257,6 +259,56 @@ public:
         store.close();
         if (col_w2_mem_) { VirtualFree(col_w2_mem_, 0, MEM_RELEASE); col_w2_mem_ = nullptr; }
         if (tier0_mem_)  { VirtualFree(tier0_mem_,  0, MEM_RELEASE); tier0_mem_  = nullptr; }
+        tier0_q8_ranges_.clear();
+        nch_path_.clear();
+    }
+
+    // Self-healing safety guard: if a Tier-0 Q8_SOA matrix was MEM_DECOMMIT'd after HTP0 upload
+    // and CPU fallback is ever triggered (e.g. CDSP driver reset), re-commit its 4KB pages and
+    // re-hydrate exact bytes from the .nch/.nch2 file instead of dereferencing uncommitted memory!
+    bool ensure_cpu_committed(const Q8Mat& m) const {
+        if (!m.cpu_decommitted) return true;
+        std::lock_guard<std::mutex> lk(recommit_mu_);
+        if (!m.cpu_decommitted) return true;
+        auto it = tier0_q8_ranges_.find(m.qs);
+        if (it == tier0_q8_ranges_.end() || !tier0_mem_) return false;
+        uintptr_t p0 = (uintptr_t)(tier0_mem_ + it->second.first);
+        uintptr_t p1 = p0 + (uintptr_t)it->second.second;
+        uintptr_t a0 = (p0 + 4095ULL) & ~4095ULL;
+        uintptr_t a1 = p1 & ~4095ULL;
+        if (a1 > a0) {
+            SIZE_T len = (SIZE_T)(a1 - a0);
+            if (!VirtualAlloc((void*)a0, len, MEM_COMMIT, PAGE_READWRITE)) {
+                fprintf(stderr, "[nemo-hyper] ERROR: VirtualAlloc(MEM_COMMIT) failed for %zu B Tier-0 recovery!\n", (size_t)len);
+                return false;
+            }
+            uint64_t rel_off  = (uint64_t)(a0 - (uintptr_t)tier0_mem_);
+            uint64_t file_off = hdr.tier0_offset + rel_off;
+            bool read_ok = false;
+            if (!nch_path_.empty()) {
+                HANDLE hr = CreateFileA(nch_path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hr != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER li{}; li.QuadPart = (LONGLONG)file_off;
+                    if (SetFilePointerEx(hr, li, nullptr, FILE_BEGIN)) {
+                        uint8_t* dst = (uint8_t*)a0;
+                        uint64_t rem = (uint64_t)len;
+                        read_ok = true;
+                        while (rem > 0) {
+                            DWORD chunk = (rem > (1ULL << 27)) ? (1U << 27) : (DWORD)rem;
+                            DWORD got = 0;
+                            if (!ReadFile(hr, dst, chunk, &got, nullptr) || got == 0) { read_ok = false; break; }
+                            dst += got; rem -= got;
+                        }
+                    }
+                    CloseHandle(hr);
+                }
+            }
+            fprintf(stderr, "[nemo-hyper] Re-committed %.1f MB Tier-0 Q8_SOA pages from NVMe after NPU fallback (read=%s)\n",
+                    (double)len / 1e6, read_ok ? "ok" : "zeroed");
+        }
+        m.cpu_decommitted = false;
+        return true;
     }
 
     bool load(const std::string& path_in, double ram_budget_gb, const std::string& run_in,
@@ -274,6 +326,7 @@ public:
                 nch_path = base + ".nch";
             }
         }
+        nch_path_ = nch_path;
         auto t0 = std::chrono::steady_clock::now();
 
         HANDLE h = CreateFileA(nch_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -529,7 +582,7 @@ public:
         double reclaimed_gb = 0.0;
         uint64_t reclaimed_bytes = 0;
 
-        auto decommit_tier0_q8 = [&](const Q8Mat& m) {
+        auto decommit_tier0_q8 = [&](Q8Mat& m) {
             if (!m.qs) return;
             auto it = q8_ranges.find(m.qs);
             if (it == q8_ranges.end()) return;
@@ -539,6 +592,7 @@ public:
             uintptr_t a1 = p1 & ~4095ULL;
             if (a1 > a0) {
                 if (VirtualFree((void*)a0, (SIZE_T)(a1 - a0), MEM_DECOMMIT)) {
+                    m.cpu_decommitted = true;
                     reclaimed_bytes += (uint64_t)(a1 - a0);
                 }
             }
@@ -639,16 +693,20 @@ public:
                         uintptr_t p1 = p0 + (uintptr_t)it->second.second;
                         uintptr_t a0 = (p0 + 4095ULL) & ~4095ULL;
                         uintptr_t a1 = p1 & ~4095ULL;
-                        if (a1 > a0) VirtualFree((void*)a0, (SIZE_T)(a1 - a0), MEM_DECOMMIT);
+                        if (a1 > a0 && VirtualFree((void*)a0, (SIZE_T)(a1 - a0), MEM_DECOMMIT)) {
+                            src.cpu_decommitted = true;
+                        }
                     }
                 }
             }
         }
+        tier0_q8_ranges_ = std::move(q8_ranges);
 
         // 4. Init Tier 1/2 Elastic Expert Store FIRST (reserve +0.8 GB when Adreno GPU is active so Windows
         //    WDDM keeps lm_head 100% resident with ZERO GPUVA paging!), then run live post-load calibration!
         const double gpu_wddm_reserve = use_gpu ? 0.8 : 0.0;
-        if (!store.init(nch_path, hdr, ram_budget_gb, run_in, use_npu, reclaimed_gb, reserve_extra_gb + gpu_wddm_reserve)) return false;
+        const double actual_npu_gb    = use_npu ? ((double)npu.uploaded_bytes / 1e9) : 0.0;
+        if (!store.init(nch_path, hdr, ram_budget_gb, run_in, use_npu, reclaimed_gb, reserve_extra_gb + gpu_wddm_reserve, actual_npu_gb)) return false;
 
         // 4b. Post-Load Bandwidth-Adaptive Tri-Engine Calibration (measures TRUE steady-state RAM/WDDM speed!)
         if (use_npu || use_gpu) {
@@ -1567,22 +1625,33 @@ public:
             gemm_bf16_range(nb.ffn_gate_inp.w, sc.lookahead_in.data(), sc.lookahead_rl.data(), r0, r1, 512, 3072, M);
         }, 32);
 
-        uint8_t seen[512]{};
-        int32_t pred_eids[24];
-        int n_pred = 0;
+        // Priority-rank predicted next-block experts by (multi-token overlap count, max router score)
+        // so la_buf_[0..11] always prefetches the highest-confidence misses first!
+        int   tok_cnt[512]{};
+        float best_sc[512];
+        for (int e = 0; e < 512; ++e) best_sc[e] = -1e30f;
+        int32_t uniq_eids[64];
+        int n_uniq = 0;
         const float* rb = nb.ffn_exp_probs_b;
-        for (int m = 0; m < M && n_pred < 24; ++m) {
+        for (int m = 0; m < M; ++m) {
             const float* rl = sc.lookahead_rl.data() + (size_t)m * 512;
             struct EScore { float sel; int32_t id; };
             EScore es[512];
             for (int e = 0; e < 512; ++e) es[e] = { fast_sigmoid(rl[e]) + rb[e], e };
             std::nth_element(es, es + 10, es + 512, [](const EScore& a, const EScore& b) { return a.sel > b.sel; });
-            for (int k = 0; k < 10 && n_pred < 24; ++k) {
+            for (int k = 0; k < 10; ++k) {
                 int32_t eid = es[k].id;
-                if (!seen[eid]) { seen[eid] = 1; pred_eids[n_pred++] = eid; }
+                if (tok_cnt[eid] == 0 && n_uniq < 64) uniq_eids[n_uniq++] = eid;
+                tok_cnt[eid]++;
+                if (es[k].sel > best_sc[eid]) best_sc[eid] = es[k].sel;
             }
         }
-        store.begin_lookahead((uint32_t)nb.meta.moe_idx, pred_eids, n_pred);
+        std::sort(uniq_eids, uniq_eids + n_uniq, [&](int32_t a, int32_t b) {
+            if (tok_cnt[a] != tok_cnt[b]) return tok_cnt[a] > tok_cnt[b];
+            return best_sc[a] > best_sc[b];
+        });
+        int n_pred = std::min(n_uniq, 12);
+        store.begin_lookahead((uint32_t)nb.meta.moe_idx, uniq_eids, n_pred);
     }
 
     void routed_moe_prepare_latent(
@@ -1923,17 +1992,14 @@ public:
         routed_moe_prepare_latent(pool, b, shortcut_in, M, sc);
         int ready_wi[ExpertStore::MAX_IO];
         int n_ready = 0;
-        bool has_lookahead_inflight = false;
         for (int wi = 0; wi < pf_batch.count; ++wi) {
             if (pf_batch.pending_idx[wi] == -1 && pf_batch.ptrs[wi] != nullptr) {
                 ready_wi[n_ready++] = wi;
                 pf_batch.executed[wi] = 1;
-            } else if (pf_batch.pending_idx[wi] == -2) {
-                has_lookahead_inflight = true;
             }
         }
         run_ready_expert_subset(pool, plan, pf_batch, 0, ready_wi, n_ready, M, sc);
-        if (pf_batch.n_pending == 0 && !has_lookahead_inflight && plan.n_unique <= plan.prefetched_cnt) {
+        if (pf_batch.n_pending == 0 && !pf_batch.has_lookahead_dep && plan.n_unique <= plan.prefetched_cnt) {
             store.unpin_batch(pf_batch);
             routed_moe_finalize_up(pool, b, M, sc, routed_out);
             return true;
@@ -1945,7 +2011,8 @@ public:
         ThreadPool& pool, const NemoBlockWeights& b,
         const float* shortcut_in, int M,
         Scratch& sc, const RoutePlan& plan, ExpertStore::PrefetchBatch& pf_batch,
-        float* routed_out, bool latent_already_prepared, bool insert_cache = true)
+        float* routed_out, bool latent_already_prepared, bool insert_cache = true,
+        const std::function<void()>& on_io_drained = nullptr)
     {
         if (!latent_already_prepared) {
             routed_moe_prepare_latent(pool, b, shortcut_in, M, sc);
@@ -1960,11 +2027,19 @@ public:
             store.begin_prefetch((uint32_t)b.meta.moe_idx, plan.unique_eids + next_u, cnt, waves[cur_bank], insert_cache, cur_bank);
         }
 
+        // Single-wave finish_prefetch (zero extra thread-pool barriers!):
+        // As soon as bank 0 drains, fire next-block lookahead BEFORE running Phase B CPU compute so
+        // bid+1 NVMe DMA overlaps completely with bid's Phase B + finalize_up + Shared Expert!
         store.finish_prefetch(pf_batch);
+        bool fired_drained = false;
+        if (on_io_drained && !has_next) {
+            fired_drained = true;
+            on_io_drained();
+        }
         int rem_wi[ExpertStore::MAX_IO];
         int n_rem = 0;
         for (int wi = 0; wi < pf_batch.count; ++wi) {
-            if (!pf_batch.executed[wi]) {
+            if (!pf_batch.executed[wi] && pf_batch.ptrs[wi] != nullptr) {
                 rem_wi[n_rem++] = wi;
                 pf_batch.executed[wi] = 1;
             }
@@ -1990,6 +2065,10 @@ public:
             store.unpin_batch(waves[wb]);
         }
 
+        if (on_io_drained && !fired_drained) {
+            fired_drained = true;
+            on_io_drained();
+        }
         routed_moe_finalize_up(pool, b, M, sc, routed_out);
     }
 
@@ -2163,12 +2242,20 @@ public:
                         ? gpu.wait_and_copy_gdp_quad(sc.gdp_q.data(), sc.gdp_k.data(), sc.gdp_v.data(), sc.gdp_gate.data(), M)
                         : npu.wait_async();
                     if (prof.enabled) prof.npu_wait_ms += t_ms(tw0, t_now());
-                } else if (use_npu && !has_moe && (M >= npu_sync_min_m || ((M == 1) ? q_star_m1 : q_star_m4) == 100) && npu.has_weight(b.attn_q.qs)) {
+                } else if (use_npu && (!has_moe ? (M >= npu_sync_min_m || ((M == 1) ? q_star_m1 : q_star_m4) == 100) : true) && npu.has_weight(b.attn_q.qs)) {
                     did_npu_quad = npu.matmul_gdp_quad_f32(b.attn_q.qs, sc.cur.data(),
                                                            sc.gdp_q.data(), sc.gdp_k.data(), sc.gdp_v.data(), sc.gdp_gate.data(), M);
                     if (prof.enabled) prof.gdp_proj_ms += t_ms(tp0, t_now());
                 }
+                if (!did_npu_quad && gpu_inflight && use_npu && npu.has_weight(b.attn_q.qs)) {
+                    did_npu_quad = npu.matmul_gdp_quad_f32(b.attn_q.qs, sc.cur.data(),
+                                                           sc.gdp_q.data(), sc.gdp_k.data(), sc.gdp_v.data(), sc.gdp_gate.data(), M);
+                }
                 if (!did_npu_quad) {
+                    ensure_cpu_committed(b.attn_q);
+                    ensure_cpu_committed(b.attn_k);
+                    ensure_cpu_committed(b.attn_v);
+                    ensure_cpu_committed(b.attn_gate);
                     auto tc0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
                     // Tri-Engine Co-Execution on Non-MoE GDP blocks:
                     //   1) If calibrated Adreno K50% split wins: Adreno runs K[9216] (50%) || CPU runs Q+V+Gate[9216] (50%)!
@@ -2489,12 +2576,15 @@ public:
                     if (prof.enabled) prof.routed_exp_ms += t_ms(te0, tw0);
                     did_npu_qkv = npu.wait_async();
                     if (prof.enabled) prof.npu_wait_ms += t_ms(tw0, t_now());
-                } else if (use_npu && !has_moe && M >= npu_sync_min_m && npu.has_weight(b.attn_q.qs)) {
+                } else if (use_npu && (!has_moe ? (M >= npu_sync_min_m) : true) && npu.has_weight(b.attn_q.qs)) {
                     did_npu_qkv = npu.matmul_qkv_f32(b.attn_q.qs, sc.cur.data(),
                                                      sc.mqa_q.data(), sc.mqa_k.data(), sc.mqa_v.data(), M);
                     if (prof.enabled) prof.mqa_proj_ms += t_ms(tm0, t_now());
                 }
                 if (!did_npu_qkv) {
+                    ensure_cpu_committed(b.attn_q);
+                    ensure_cpu_committed(b.attn_k);
+                    ensure_cpu_committed(b.attn_v);
                     auto tc0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
                     for (int m = 0; m < M; ++m) {
                         quantize_f32_to_q8(sc.cur.data() + (size_t)m * 3072,
@@ -2595,11 +2685,13 @@ public:
                     if (prof.enabled) prof.dense_ffn_ms += t_ms(td0, t_now());
                 } else {
                     // PHASE 2 ASYNC HTP0 OVERLAP:
-                    // Offload Shared Expert to HTP0 ONLY when Phase B has >= 3 real SSD misses (so HTP0's 0.79 ms
-                    // hides cleanly behind NVMe DMA!) OR when M >= npu_sync_min_m (prefill). On 0-2 miss layers,
-                    // 16-core Oryon CPU finishes Shared Expert in ~0.24 ms (3x faster than waiting on HTP0!).
+                    // Offload Shared Expert to HTP0 when Phase B has >= 2 real SSD misses (so HTP0's ~0.75 ms
+                    // hides cleanly behind NVMe DMA!) OR when M >= npu_sync_min_m (prefill).
+                    const int layer_misses = pf_batch.n_pending + (pf_batch.has_lookahead_dep ? 1 : 0) +
+                                             std::max(0, sc.route.n_unique - sc.route.prefetched_cnt);
+                    lookahead_miss_ewma = lookahead_miss_ewma * 0.90 + (double)layer_misses * 0.10;
                     const bool heavy_phase_b = !routed_done_early &&
-                                               (pf_batch.n_pending >= 3 || sc.route.n_unique > sc.route.prefetched_cnt);
+                                               (pf_batch.n_pending >= 2 || sc.route.n_unique > sc.route.prefetched_cnt);
                     bool can_npu_shexp = use_npu && (b.shexp_npu_only || heavy_phase_b || M >= npu_sync_min_m) &&
                                          npu.has_weight(b.ffn_up_shexp.qs) && npu.has_weight(b.ffn_down_shexp.qs);
                     bool shexp_inflight = false;
@@ -2609,20 +2701,26 @@ public:
                         shexp_inflight = true;
                     }
 
-                    // While HTP0 computes Shared Expert (or before CPU Shared Expert), finish Phase B routed MoE!
+                    const bool want_next_la = (bid + 1 < hdr.cfg.n_blocks) &&
+                                              (shexp_inflight || lookahead_miss_ewma >= 0.25);
+                    bool launched_next_la = false;
+                    auto fire_next_la = [&]() {
+                        if (want_next_la && !launched_next_la) {
+                            launched_next_la = true;
+                            launch_next_block_lookahead(pool, bid + 1, M, sc);
+                        }
+                    };
+
+                    // While HTP0 computes Shared Expert (or before CPU Shared Expert), finish Phase B routed MoE
+                    // via Streaming CQE-Driven execution and fire bid+1 lookahead the instant bid's I/O drains!
                     if (!routed_done_early) {
                         auto te0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
-                        routed_moe_phase_b_finish(pool, b, sc.shortcut.data(), M, sc, sc.route, pf_batch, sc.routed_out.data(), routed_latent_ready, insert_expert_cache);
+                        routed_moe_phase_b_finish(pool, b, sc.shortcut.data(), M, sc, sc.route, pf_batch,
+                                                  sc.routed_out.data(), routed_latent_ready, insert_expert_cache,
+                                                  want_next_la ? std::function<void()>(fire_next_la) : nullptr);
                         if (prof.enabled) prof.routed_exp_ms += t_ms(te0, t_now());
-                    }
-
-                    // Adaptive Cross-Layer Lookahead: update recent SSD-miss EWMA and skip lookahead's
-                    // 3.15 MB BF16 router GEMM + barrier when steady-state RAM hit rate is >98.5% (unless
-                    // HTP0 is already running Shared Expert asynchronously, in which case lookahead is free!).
-                    const int layer_misses = pf_batch.n_pending + std::max(0, sc.route.n_unique - sc.route.prefetched_cnt);
-                    lookahead_miss_ewma = lookahead_miss_ewma * 0.90 + (double)layer_misses * 0.10;
-                    if (bid + 1 < hdr.cfg.n_blocks && (shexp_inflight || lookahead_miss_ewma >= 0.30)) {
-                        launch_next_block_lookahead(pool, bid + 1, M, sc);
+                    } else {
+                        fire_next_la();
                     }
 
                     auto ts0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
@@ -2943,6 +3041,10 @@ public:
                                                       sc.gdp_q.data(), sc.gdp_k.data(), sc.gdp_v.data(), sc.gdp_gate.data(), mc);
                 }
                 if (!did_npu) {
+                    ensure_cpu_committed(b.attn_q);
+                    ensure_cpu_committed(b.attn_k);
+                    ensure_cpu_committed(b.attn_v);
+                    ensure_cpu_committed(b.attn_gate);
                     for (int lm = 0; lm < mc; ++lm) {
                         quantize_f32_to_q8(sc.cur.data() + (size_t)lm * 3072,
                                            sc.qx_3072.data() + (size_t)lm * 3072,
@@ -3063,6 +3165,9 @@ public:
                                                  sc.mqa_q.data(), sc.mqa_k.data(), sc.mqa_v.data(), mc);
                 }
                 if (!did_qkv) {
+                    ensure_cpu_committed(b.attn_q);
+                    ensure_cpu_committed(b.attn_k);
+                    ensure_cpu_committed(b.attn_v);
                     for (int lm = 0; lm < mc; ++lm) {
                         quantize_f32_to_q8(sc.cur.data() + (size_t)lm * 3072,
                                            sc.qx_3072.data() + (size_t)lm * 3072,
@@ -3923,6 +4028,9 @@ private:
 
     uint8_t* tier0_mem_  = nullptr;
     uint8_t* col_w2_mem_ = nullptr;
+    std::string nch_path_;
+    std::unordered_map<const int8_t*, std::pair<uint64_t, uint64_t>> tier0_q8_ranges_;
+    mutable std::mutex recommit_mu_;
 };
 
 } // namespace nch

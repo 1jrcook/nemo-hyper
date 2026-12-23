@@ -94,6 +94,8 @@ int main(int argc, char** argv) {
     std::string prompt;
     std::string prompt2;
     std::string cli_image_path;
+    std::string preload_heat_path;
+    std::string save_heat_path;
     bool        raw_prompt = false;
     int         max_tokens = 128;
     float       temp = 0.0f;
@@ -149,6 +151,8 @@ int main(int argc, char** argv) {
         else if (a == "--ablit-scale") scfg.ablit_scale = (float)std::atof(next().c_str());
         else if (a == "--prompt") { prompt = next(); raw_prompt = false; }
         else if (a == "--prompt2") { prompt2 = next(); }
+        else if (a == "--preload-heat") { preload_heat_path = next(); }
+        else if (a == "--save-heat") { save_heat_path = next(); }
         else if (a == "--raw-prompt") { prompt = next(); raw_prompt = true; }
         else if (a == "--image") { cli_image_path = next(); }
         else if (a == "--max-tokens" || a == "-n") max_tokens = std::atoi(next().c_str());
@@ -172,6 +176,13 @@ int main(int argc, char** argv) {
     }
 
     if (!serve && prompt.empty() && dump_logits == 0 && !bench_ops && verify_macro_n == 0 && bench_macro_diverse_n == 0 && bench_ctx_n == 0) serve = true;
+    // In production --serve mode, auto-persist expert heatmap next to the model if --ctx-cache-dir wasn't passed!
+    if (serve && scfg.ctx_cache_dir.empty() && scfg.heatmap_path.empty()) {
+        size_t sep = model_path.find_last_of("\\/");
+        if (sep != std::string::npos) {
+            scfg.heatmap_path = model_path.substr(0, sep) + "\\nemo_heat.bin";
+        }
+    }
     if (threads <= 0) {
         int hw = (int)std::thread::hardware_concurrency();
         threads = (hw >= 18) ? 16 : std::max(1, hw - 2);
@@ -188,6 +199,15 @@ int main(int argc, char** argv) {
 
     if (serve) {
         return HttpServer::run(eng, host, port);
+    }
+
+    if (!preload_heat_path.empty()) {
+        auto tw0 = std::chrono::steady_clock::now();
+        int nw = eng.model.store.warm_all_from_heatmap(preload_heat_path);
+        double ws = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+        printf("[cli] Pre-warmed %d hot experts from %s in %.2f s (%.2f GB/s)\n",
+               nw, preload_heat_path.c_str(), ws,
+               ((double)nw * (double)eng.model.store.blob_bytes() / 1e9) / std::max(0.01, ws));
     }
 
     if (bench_ops) {
@@ -589,11 +609,15 @@ int main(int argc, char** argv) {
         printf("Generate : %d tok in %.1f ms (%.2f tok/s)\n", gm.predicted_n, gm.predicted_ms, gtps);
         printf("Spec     : %d / %d accepted (%.1f%%)\n", gm.spec_accepted, gm.spec_proposed,
                gm.spec_proposed > 0 ? 100.0 * gm.spec_accepted / gm.spec_proposed : 0.0);
-        printf("Cache    : %.1f%% hit | active=%u/%u | SSD wait %.1f ms | lookahead %llu | NPU q*=%d%%/%d%% dispatches %llu\n",
+        printf("Cache    : %.1f%% hit | active=%u/%u | SSD wait %.1f ms | lookahead %llu | s3(prom %llu, ev %llu) | embL1 %llu/%llu | NPU q*=%d%%/%d%% dispatches %llu\n",
                gm.expert_hit_pct,
                eng.model.store.active_slots(), eng.model.store.num_slots(),
                gm.ssd_wait_ms,
                (unsigned long long)eng.model.store.stats().lookahead_hits,
+               (unsigned long long)eng.model.store.stats().s3_promotions,
+               (unsigned long long)eng.model.store.stats().s3_prob_evicts,
+               (unsigned long long)eng.model.store.stats().emb_l1_hits,
+               (unsigned long long)(eng.model.store.stats().emb_l1_hits + eng.model.store.stats().emb_l1_misses),
                eng.model.q_star_m1, eng.model.q_star_m4,
                (unsigned long long)gm.npu_dispatches);
         if (profile) {
@@ -603,8 +627,16 @@ int main(int argc, char** argv) {
                    p.gdp_proj_ms, p.gdp_rec_ms, p.gdp_wo_ms, p.mqa_proj_ms, p.mqa_attn_ms, dsa_prune, p.mqa_wo_ms);
             printf("         : dense_ffn=%.1f shared=%.1f router=%.1f (pf_issue=%.1f) routed_moe=%.1f npu_wait=%.1f lm_head=%.1f\n",
                    p.dense_ffn_ms, p.shared_exp_ms, p.router_ms - p.prefetch_ms, p.prefetch_ms, p.routed_exp_ms, p.npu_wait_ms, p.lm_head_ms);
-            printf("         : mtp_draft=%.1f (mtp_lmhead=%.1f) mtp_commit=%.1f rollback=%.1f\n",
-                   p.mtp_draft_ms, p.mtp_lmhead_ms, p.mtp_commit_ms, p.rollback_ms);
+            printf("         : mtp_draft=%.1f (mtp_lmhead=%.1f) mtp_commit=%.1f rollback=%.1f | spec_obs=[%llu,%llu,%llu,%llu] ms=[%.0f,%.0f,%.0f,%.0f]\n",
+                   p.mtp_draft_ms, p.mtp_lmhead_ms, p.mtp_commit_ms, p.rollback_ms,
+                   (unsigned long long)eng.spec_ctrl.step_obs[0], (unsigned long long)eng.spec_ctrl.step_obs[1],
+                   (unsigned long long)eng.spec_ctrl.step_obs[2], (unsigned long long)eng.spec_ctrl.step_obs[3],
+                   eng.spec_ctrl.step_ms[0], eng.spec_ctrl.step_ms[1], eng.spec_ctrl.step_ms[2], eng.spec_ctrl.step_ms[3]);
+        }
+    }
+    if (!save_heat_path.empty()) {
+        if (eng.model.store.save_heatmap(save_heat_path)) {
+            printf("[cli] Saved expert heatmap to %s\n", save_heat_path.c_str());
         }
     }
     return 0;
