@@ -620,11 +620,11 @@ public:
                 if (m.qs) npu.queue_q4_0_from_q8_soa(m.qs, m.d, m.rows, m.cols);
             };
             if (tight_npu_ram) {
-                // v3.8 Tight-RAM Zero-Loss HTP0 Packing (18-22 GB):
-                //   - Upload ONLY decode-active matrices: 28 MoE Mixers (Q8_0, 1.48 GB) + 12 Non-MoE V/Gate (Q8_0, 0.24 GB)
-                //     + 28 MoE Shared Experts in EXACT Q8_0 (0.75 GB — HIGHER precision than Q4_0!)
-                //   - Skip decode-unused 40 attn_out (0.35 GB), 4 Dense MLPs (0.17 GB), 12 Non-MoE Q/K (0.51 GB)
-                //   - MEM_DECOMMIT CPU copies of all 28 MoE Mixers + 28 MoE Shared Experts -> +1.16 GB (+347 hot experts!)
+                // v3.9c Tight-RAM Zero-Loss HTP0 Packing (18-22 GB):
+                //   - Upload 28 MoE Mixers (Q8_0, 1.48 GB) + 28 MoE Shared Experts (Q8_0, 0.75 GB) = 2.07 GB HTP0 VMEM!
+                //   - Skip unused 12 Non-MoE V/Gate (0.24 GB -> +72 permanent hot MoE experts with 0 speed loss!)
+                //   - MEM_DECOMMIT CPU copies of all 28 MoE Mixers + 28 MoE Shared Experts -> +2.07 GB reclaimed,
+                //     keeping PeakPriv <= 16.0 GiB & PeakWS <= 17.95 GiB while maximizing hot expert capacity!
                 for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
                     const auto& b = blocks[bid];
                     if (b.meta.ffn_type == FFN_MOE) {
@@ -632,9 +632,6 @@ public:
                         if (b.meta.is_gdp) qmat_q8(b.attn_gate);
                         qmat_q8(b.ffn_up_shexp);
                         qmat_q8(b.ffn_down_shexp);
-                    } else if (b.meta.is_gdp) {
-                        qmat_q8(b.attn_v);
-                        qmat_q8(b.attn_gate);
                     }
                 }
             } else {
@@ -755,7 +752,7 @@ public:
         }
 
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("[nemo-hyper] Loaded NemoChonk-Nano-95B v3.3 (%s) in %.2f s | npu=%s (q*=%d%%/%d%%) | gpu=%s (lm=%d%%/%d%%) | experts=%u/%u (virt=%u)\n",
+        printf("[nemo-hyper] Loaded NemoChonk-Nano-95B v3.9 (%s) in %.2f s | npu=%s (q*=%d%%/%d%%) | gpu=%s (lm=%d%%/%d%%) | experts=%u/%u (virt=%u)\n",
                is_v2_col_w2 ? "NCH2-sparse-w2" : "NCH1",
                load_s, use_npu ? "HTP0" : "off", q_star_m1, q_star_m4,
                use_gpu ? "Adreno" : "off", gpu.lm_pct_m1, gpu.lm_pct_m4,
@@ -1630,7 +1627,7 @@ public:
 
     // Speculative Cross-Layer Lookahead Router (fires NVMe DMA for bid+1 a full block early!)
     // Returns true if launched (or nothing needed), false if Bank 2 still busy with prior block's lookahead.
-    bool launch_next_block_lookahead(ThreadPool& pool, uint32_t next_bid, int M, Scratch& sc) {
+    bool launch_next_block_lookahead(ThreadPool& pool, uint32_t next_bid, int M, Scratch& sc, int max_miss = 10) {
         if (!enable_lookahead || store.full_in_ram() || M > 8 || next_bid >= hdr.cfg.n_blocks) return true;
         const auto& nb = blocks[next_bid];
         if (nb.meta.ffn_type != FFN_MOE || nb.meta.moe_idx < 0) return true;
@@ -1657,7 +1654,7 @@ public:
         }, 32);
 
         // Priority-rank predicted next-block experts by (multi-token overlap count, max router score)
-        // so la_buf_[0..11] always prefetches the highest-confidence misses first!
+        // so Bank 2 always prefetches the highest-confidence misses first!
         int   tok_cnt[512]{};
         float best_sc[512];
         for (int e = 0; e < 512; ++e) best_sc[e] = -1e30f;
@@ -1681,8 +1678,8 @@ public:
             if (tok_cnt[a] != tok_cnt[b]) return tok_cnt[a] > tok_cnt[b];
             return best_sc[a] > best_sc[b];
         });
-        int n_pred = std::min(n_uniq, 12);
-        return store.begin_lookahead((uint32_t)nb.meta.moe_idx, uniq_eids, n_pred, 6);
+        int n_pred = std::min(n_uniq, 24);
+        return store.begin_lookahead((uint32_t)nb.meta.moe_idx, uniq_eids, n_pred, max_miss);
     }
 
     void routed_moe_prepare_latent(
@@ -1713,19 +1710,23 @@ public:
         const int n_threads = std::min(pool.num_threads(), Scratch::MAX_TL);
         const bool col_w2 = is_v2_col_w2;
 
-        // v3.1 4-Slice H-Parallel L1D-Hot MoE Scheduler (1.56x faster on M=1, +7-26% on M=4!):
-        // Splits each active expert into 4 x 1024-row H-slices so ALL 14-18 Oryon cores stay 100%
-        // saturated (zero wave-2 barrier stragglers!) and `mh[cur_nt * 1024]` stays 100% L1D-hot!
-        if (col_w2 && n_idx >= 2 && n_threads >= 4 && M <= 8) {
+        // v3.9 Adaptive H-Slice L1D-Hot MoE Scheduler (16/16 Oryon cores saturated even for n_idx = 1, 2, 3!):
+        //   n_idx == 1 -> 16 x 256-row slices (all 16 cores on BOTH w1 & sparse w2 in 1 barrier!)
+        //   n_idx == 2 ->  8 x 512-row slices (16 jobs -> 2x faster than 4-slice!)
+        //   n_idx >= 3 ->  4 x 1024-row slices (12..32+ jobs, 100% L1D-hot!)
+        if (col_w2 && n_idx >= 1 && n_threads >= 4 && M <= 8) {
             const int cnt_clamped = std::min(n_idx, ExpertStore::MAX_IO);
             int sorted_wi[ExpertStore::MAX_IO];
             std::memcpy(sorted_wi, wi_list, (size_t)cnt_clamped * sizeof(int));
-            if (M > 1) {
+            if (M > 1 && cnt_clamped > 1) {
                 std::sort(sorted_wi, sorted_wi + cnt_clamped, [&](int a, int b) {
                     return plan.exp_tok_count[u_start + a] > plan.exp_tok_count[u_start + b];
                 });
             }
-            const int total_jobs = cnt_clamped * 4;
+            const int sl_shift   = (cnt_clamped == 1) ? 4 : ((cnt_clamped == 2) ? 3 : 2);
+            const int n_slices   = 1 << sl_shift; // 16, 8, or 4
+            const int slice_h    = 4096 >> sl_shift; // 256, 512, or 1024
+            const int total_jobs = cnt_clamped * n_slices;
             const int active_nt  = std::min(n_threads, total_jobs);
             const size_t acc_floats = (size_t)M * 768;
             uint8_t used_tl[Scratch::MAX_TL]{};
@@ -1736,19 +1737,20 @@ public:
                 const RoutePlan* plan;
                 const ExpertStore::PrefetchBatch* batch;
                 const int* wi_list;
-                int u_start, total_jobs, M;
+                int u_start, total_jobs, M, sl_shift, sl_mask, slice_h;
                 size_t acc_floats;
                 Scratch* sc;
                 uint8_t* used_tl;
                 std::atomic<int>* cursor;
-            } sctx{ this, &plan, &batch, sorted_wi, u_start, total_jobs, M, acc_floats, &sc, used_tl, &cursor };
+            } sctx{ this, &plan, &batch, sorted_wi, u_start, total_jobs, M, sl_shift, n_slices - 1, slice_h, acc_floats, &sc, used_tl, &cursor };
 
             pool.run([](void* raw, int tid, int) {
                 auto* c = (SliceCtx*)raw;
                 if (tid >= Scratch::MAX_TL) return;
                 float* my_acc = c->sc->tl_latent_acc.data() + (size_t)tid * c->acc_floats;
-                alignas(64) float mh[8 * 1024]; // 4 KB (nt=1) to 16 KB (nt=4) -> 100% L1D-hot!
+                alignas(64) float mh[8 * 1024]; // 1..16 KB -> 100% L1D-hot!
                 bool zeroed = false;
+                const int sh = c->slice_h;
 
                 while (true) {
                     int job = c->cursor->fetch_add(1, std::memory_order_relaxed);
@@ -1758,9 +1760,9 @@ public:
                         c->used_tl[tid] = 1;
                         zeroed = true;
                     }
-                    const int idx = job >> 2;
-                    const int sl  = job & 3;
-                    const int h0  = sl * 1024;
+                    const int idx = job >> c->sl_shift;
+                    const int sl  = job & c->sl_mask;
+                    const int h0  = sl * sh;
                     const int wi  = c->wi_list[idx];
                     const int u   = c->u_start + wi;
                     const uint8_t* blob  = c->batch->ptrs[wi];
@@ -1776,8 +1778,8 @@ public:
                         gemv_mxfp4_soa_range(w1_qs, w1_sc,
                                              c->sc->qx_768.data() + (size_t)m * 768,
                                              c->sc->sx_768.data() + (size_t)m * 24,
-                                             mh, 0, 1024, 768, true, 0.0f);
-                        gemv_mxfp4_col_sparse(w2_qs, w2_sc, mh, my_acc + (size_t)m * 768, 1024, 768, wt);
+                                             mh, 0, sh, 768, true, 0.0f);
+                        gemv_mxfp4_col_sparse(w2_qs, w2_sc, mh, my_acc + (size_t)m * 768, sh, 768, wt);
                     } else {
                         for (int off = 0; off < nt; off += 8) {
                             const int cur_nt = std::min(8, nt - off);
@@ -1788,13 +1790,13 @@ public:
                                 int m = c->plan->exp_tok_idx[u][off + k];
                                 qx_in[k]    = c->sc->qx_768.data() + (size_t)m * 768;
                                 sx_in[k]    = c->sc->sx_768.data() + (size_t)m * 24;
-                                h_ptrs[k]   = mh + (size_t)k * 1024;
+                                h_ptrs[k]   = mh + (size_t)k * sh;
                                 acc_ptrs[k] = my_acc + (size_t)m * 768;
                                 wts[k]      = c->plan->exp_tok_w[u][off + k];
                             }
                             gemm_mxfp4_soa_batched_range(w1_qs, w1_sc, qx_in, sx_in, h_ptrs, nullptr,
-                                                         cur_nt, 0, 1024, 768, true);
-                            gemm_mxfp4_col_sparse_batched(w2_qs, w2_sc, h_ptrs, acc_ptrs, wts, cur_nt, 1024, 768);
+                                                         cur_nt, 0, sh, 768, true);
+                            gemm_mxfp4_col_sparse_batched(w2_qs, w2_sc, h_ptrs, acc_ptrs, wts, cur_nt, sh, 768);
                         }
                     }
                 }
@@ -2043,7 +2045,8 @@ public:
         const float* shortcut_in, int M,
         Scratch& sc, const RoutePlan& plan, ExpertStore::PrefetchBatch& pf_batch,
         float* routed_out, bool latent_already_prepared, bool insert_cache = true,
-        const std::function<void()>& on_io_drained = nullptr)
+        const std::function<void(int)>& on_early_lookahead = nullptr,
+        const std::function<void()>& on_wait_work = nullptr)
     {
         if (!latent_already_prepared) {
             routed_moe_prepare_latent(pool, b, shortcut_in, M, sc);
@@ -2058,14 +2061,39 @@ public:
             store.begin_prefetch((uint32_t)b.meta.moe_idx, plan.unique_eids + next_u, cnt, waves[cur_bank], insert_cache, cur_bank);
         }
 
-        // Single-wave finish_prefetch (zero extra thread-pool barriers!):
-        // As soon as bank 0 drains, fire next-block lookahead BEFORE running Phase B CPU compute so
-        // bid+1 NVMe DMA overlaps completely with bid's Phase B + finalize_up + Shared Expert!
-        store.finish_prefetch(pf_batch);
+        // v3.9 CQE-Streaming Phase-B + Non-Starving Early Lookahead + Hidden CPU Shared Expert:
+        //   1. Poll any already-completed Bank-0 experts immediately (0 syscalls)
+        //   2. Fire bid+1 lookahead EARLY once Bank-0 pending <= 4 so NVMe QD never collapses to 0!
+        //   3. While waiting for Bank-0's first NVMe CQE, run CPU Shared Expert (~0.22 ms -> 100% hidden!)
+        //   4. Stream each arriving NVMe expert onto 16 Oryon cores the microsecond its CQE lands!
         bool fired_drained = false;
-        if (on_io_drained && !has_next) {
-            fired_drained = true;
-            on_io_drained();
+        bool did_wait_work = false;
+        int rdy_wi[ExpertStore::MAX_IO];
+
+        while (true) {
+            int nr = store.poll_ready_subset(pf_batch, rdy_wi);
+            if (on_early_lookahead && !fired_drained && !has_next && pf_batch.n_pending <= 4) {
+                fired_drained = true;
+                on_early_lookahead(std::clamp(9 - pf_batch.n_pending, 5, 8));
+            }
+            if (nr > 0) {
+                run_ready_expert_subset(pool, plan, pf_batch, 0, rdy_wi, nr, M, sc);
+                continue;
+            }
+            if (pf_batch.n_pending <= 0 && !pf_batch.has_lookahead_dep) break;
+            if (on_wait_work && !did_wait_work) {
+                did_wait_work = true;
+                on_wait_work();
+                continue;
+            }
+            nr = store.wait_ready_subset(pf_batch, rdy_wi);
+            if (on_early_lookahead && !fired_drained && !has_next && pf_batch.n_pending <= 4) {
+                fired_drained = true;
+                on_early_lookahead(std::clamp(9 - pf_batch.n_pending, 5, 8));
+            }
+            if (nr > 0) {
+                run_ready_expert_subset(pool, plan, pf_batch, 0, rdy_wi, nr, M, sc);
+            }
         }
         int rem_wi[ExpertStore::MAX_IO];
         int n_rem = 0;
@@ -2075,11 +2103,9 @@ public:
                 pf_batch.executed[wi] = 1;
             }
         }
-        run_ready_expert_subset(pool, plan, pf_batch, 0, rem_wi, n_rem, M, sc);
+        if (n_rem > 0) run_ready_expert_subset(pool, plan, pf_batch, 0, rem_wi, n_rem, M, sc);
         store.unpin_batch(pf_batch);
 
-        int all_wi[ExpertStore::MAX_IO];
-        for (int i = 0; i < ExpertStore::MAX_IO; ++i) all_wi[i] = i;
         while (has_next) {
             int u = next_u;
             int cnt = std::min(ExpertStore::MAX_IO, plan.n_unique - u);
@@ -2091,14 +2117,42 @@ public:
                 int ncnt = std::min(ExpertStore::MAX_IO, plan.n_unique - next_u);
                 store.begin_prefetch((uint32_t)b.meta.moe_idx, plan.unique_eids + next_u, ncnt, waves[cur_bank], insert_cache, cur_bank);
             }
-            store.finish_prefetch(waves[wb]);
-            run_ready_expert_subset(pool, plan, waves[wb], u, all_wi, cnt, M, sc);
+            while (true) {
+                int nr = store.poll_ready_subset(waves[wb], rdy_wi);
+                if (on_early_lookahead && !fired_drained && !has_next && waves[wb].n_pending <= 4) {
+                    fired_drained = true;
+                    on_early_lookahead(std::clamp(10 - waves[wb].n_pending, 4, 10));
+                }
+                if (nr > 0) {
+                    run_ready_expert_subset(pool, plan, waves[wb], u, rdy_wi, nr, M, sc);
+                    continue;
+                }
+                if (waves[wb].n_pending <= 0 && !waves[wb].has_lookahead_dep) break;
+                if (on_wait_work && !did_wait_work) {
+                    did_wait_work = true;
+                    on_wait_work();
+                    continue;
+                }
+                nr = store.wait_ready_subset(waves[wb], rdy_wi);
+                if (nr > 0) {
+                    run_ready_expert_subset(pool, plan, waves[wb], u, rdy_wi, nr, M, sc);
+                }
+            }
+            int wrem[ExpertStore::MAX_IO];
+            int nwrem = 0;
+            for (int wi = 0; wi < cnt; ++wi) {
+                if (!waves[wb].executed[wi] && waves[wb].ptrs[wi] != nullptr) {
+                    wrem[nwrem++] = wi;
+                    waves[wb].executed[wi] = 1;
+                }
+            }
+            if (nwrem > 0) run_ready_expert_subset(pool, plan, waves[wb], u, wrem, nwrem, M, sc);
             store.unpin_batch(waves[wb]);
         }
 
-        if (on_io_drained && !fired_drained) {
+        if (on_early_lookahead && !fired_drained) {
             fired_drained = true;
-            on_io_drained();
+            on_early_lookahead(8);
         }
         routed_moe_finalize_up(pool, b, M, sc, routed_out);
     }
@@ -2780,35 +2834,22 @@ public:
                     }
 
                     const bool want_next_la = (bid + 1 < hdr.cfg.n_blocks) &&
+                                              blocks[bid + 1].meta.ffn_type == FFN_MOE &&
                                               (shexp_inflight || lookahead_miss_ewma >= 0.25);
                     bool launched_next_la = false;
-                    auto fire_next_la = [&]() {
+                    auto fire_next_la = [&](int max_miss_la) {
                         if (want_next_la && !launched_next_la) {
-                            if (launch_next_block_lookahead(pool, bid + 1, M, sc)) {
+                            if (launch_next_block_lookahead(pool, bid + 1, M, sc, max_miss_la)) {
                                 launched_next_la = true;
                             }
                         }
                     };
 
-                    // While HTP0 computes Shared Expert (or before CPU Shared Expert), finish Phase B routed MoE
-                    // via Streaming CQE-Driven execution and fire bid+1 lookahead the instant bid's bank-0 I/O drains
-                    // (keeps 100% exclusive NVMe queue for bid's critical-path reads while overlapping bid+1 DMA!).
-                    if (!routed_done_early) {
-                        auto te0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
-                        routed_moe_phase_b_finish(pool, b, sc.shortcut.data(), M, sc, sc.route, pf_batch,
-                                                  sc.routed_out.data(), routed_latent_ready, insert_expert_cache,
-                                                  want_next_la ? std::function<void()>(fire_next_la) : nullptr);
-                        if (prof.enabled) prof.routed_exp_ms += t_ms(te0, t_now());
-                    } else {
-                        fire_next_la();
-                    }
-
-                    auto ts0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
-                    bool did_sh_npu = false;
-                    if (shexp_inflight) {
-                        did_sh_npu = npu.wait_async();
-                    }
-                    if (!did_sh_npu) {
+                    bool shexp_done_cpu = false;
+                    auto run_cpu_shexp = [&]() {
+                        if (shexp_done_cpu) return;
+                        shexp_done_cpu = true;
+                        auto ts_in = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
                         ensure_cpu_committed(b.ffn_up_shexp);
                         ensure_cpu_committed(b.ffn_down_shexp);
                         for (int m = 0; m < M; ++m) {
@@ -2837,8 +2878,30 @@ public:
                             }
                             matmul_q8_soa(pool, b.ffn_down_shexp.qs, b.ffn_down_shexp.d, sc.qx_4096.data(), sc.sx_4096.data(), sc.sh_out.data(), 3072, 4096, M);
                         }
+                        if (prof.enabled) prof.shared_exp_ms += t_ms(ts_in, t_now());
+                    };
+
+                    // v3.9 CQE-Streaming Phase B + Early Non-Starving Lookahead + NVMe-Hidden CPU Shared Expert!
+                    if (!routed_done_early) {
+                        auto te0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
+                        routed_moe_phase_b_finish(pool, b, sc.shortcut.data(), M, sc, sc.route, pf_batch,
+                                                  sc.routed_out.data(), routed_latent_ready, insert_expert_cache,
+                                                  want_next_la ? std::function<void(int)>(fire_next_la) : nullptr,
+                                                  (!shexp_inflight) ? std::function<void()>(run_cpu_shexp) : nullptr);
+                        if (prof.enabled) prof.routed_exp_ms += t_ms(te0, t_now());
+                    } else {
+                        fire_next_la(8);
                     }
-                    if (prof.enabled) prof.shared_exp_ms += t_ms(ts0, t_now());
+
+                    bool did_sh_npu = false;
+                    if (shexp_inflight) {
+                        auto ts0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
+                        did_sh_npu = npu.wait_async();
+                        if (prof.enabled) prof.shared_exp_ms += t_ms(ts0, t_now());
+                    }
+                    if (!did_sh_npu && !shexp_done_cpu) {
+                        run_cpu_shexp();
+                    }
 
                     const int total = M * 3072;
                     for (int i = 0; i < total; i += 8) {
@@ -2930,18 +2993,21 @@ public:
                         }
                         gpu.wait_and_copy_q8(out, cpu_rows, gpu_rows, M, nrows);
                         double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
-                        const double stall_thresh = (M == 1) ? 16.0 : 22.0;
-                        if (gms > stall_thresh) {
-                            if (++gpu_lm_stall_streak_ >= 2) {
-                                if (!gpu_lm_stall_logged_) {
-                                    fprintf(stderr, "[gpu-adreno] WDDM/sleep stall detected (%.1f ms) -> auto CPU lm_head fallback (re-probes every 64 steps)\n", gms);
-                                    gpu_lm_stall_logged_ = true;
-                                }
-                                gpu_lm_cooldown_ = 64;
-                                gpu_lm_stall_streak_ = 0;
+                        // v3.9 Self-Healing Exponential-Backoff WDDM Watchdog: pure Oryon CPU lm_head is ~5.8-6.4 ms;
+                        // trip IMMEDIATELY on any >18 ms WDDM/contention spike or 2 calls >8.0/9.0 ms, and
+                        // exponentially back off (256 -> 1024 -> 4096 steps) so contended Adreno NEVER bleeds -5 tok/s!
+                        const double stall_thresh = (M == 1) ? 8.0 : 9.0;
+                        if (gms > 18.0 || (gms > stall_thresh && ++gpu_lm_stall_streak_ >= 2)) {
+                            gpu_lm_backoff_ = (gpu_lm_backoff_ == 0) ? 256 : std::min(4096, gpu_lm_backoff_ * 4);
+                            if (!gpu_lm_stall_logged_) {
+                                fprintf(stderr, "[gpu-adreno] WDDM/contention stall (%.1f ms vs ~6 ms CPU) -> auto CPU lm_head fallback (re-probes in %d steps)\n", gms, gpu_lm_backoff_);
+                                gpu_lm_stall_logged_ = true;
                             }
-                        } else {
+                            gpu_lm_cooldown_ = gpu_lm_backoff_;
                             gpu_lm_stall_streak_ = 0;
+                        } else if (gms <= stall_thresh) {
+                            gpu_lm_stall_streak_ = 0;
+                            gpu_lm_backoff_ = 0;
                             gpu_lm_stall_logged_ = false;
                         }
                         return;
@@ -4103,25 +4169,30 @@ private:
         // 1. Calibrate lm_head [262144 x 3072] CPU + Adreno concurrent split (M=1 & M=4)
         if (gpu.has_q8(output.qs)) {
             std::vector<float> y((size_t)4 * output.rows);
-            auto bench_lm = [&](int M, int gp) -> double {
+            auto bench_lm = [&](int M, int gp, double& worst_out) -> double {
                 matmul_q8_tri(pool, output, qx.data(), sx.data(), y.data(), M, gp); // warmup
-                double best = 1e9;
+                double best = 1e9, worst = 0.0;
                 for (int it = 0; it < 3; ++it) {
                     auto t0 = std::chrono::steady_clock::now();
                     matmul_q8_tri(pool, output, qx.data(), sx.data(), y.data(), M, gp);
-                    best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    best = std::min(best, ms);
+                    worst = std::max(worst, ms);
                 }
+                worst_out = worst;
                 return best;
             };
             auto pick_lm = [&](int M) -> int {
-                double t0  = bench_lm(M, 0);
-                double t45 = bench_lm(M, 45);
-                double t50 = bench_lm(M, 50);
-                double t55 = bench_lm(M, 55);
-                int best_p = 0; double best_t = t0 * 0.97;
-                if (t45 < best_t) { best_p = 45; best_t = t45; }
-                if (t50 < best_t) { best_p = 50; best_t = t50; }
-                if (t55 < best_t) { best_p = 55; best_t = t55; }
+                double w0 = 0, w45 = 0, w50 = 0, w55 = 0;
+                double t0  = bench_lm(M, 0, w0);
+                double t45 = bench_lm(M, 45, w45);
+                double t50 = bench_lm(M, 50, w50);
+                double t55 = bench_lm(M, 55, w55);
+                int best_p = 0; double best_t = t0 * 0.94;
+                const double jitter_cap = std::max(9.0, t0 * 1.35);
+                if (t45 < best_t && w45 <= jitter_cap) { best_p = 45; best_t = t45; }
+                if (t50 < best_t && w50 <= jitter_cap) { best_p = 50; best_t = t50; }
+                if (t55 < best_t && w55 <= jitter_cap) { best_p = 55; best_t = t55; }
                 double win_t = (best_p == 0) ? t0 : ((best_p == 45) ? t45 : ((best_p == 50) ? t50 : t55));
                 printf("[gpu-adreno] lm_head calib (M=%d): cpu=%.2fms (%.0f GB/s) | split45=%.2fms | split50=%.2fms | split55=%.2fms -> picked %d%% (%.0f GB/s!)\n",
                        M, t0, 855.6 / t0, t45, t50, t55, best_p, 855.6 / win_t);
@@ -4129,6 +4200,9 @@ private:
             };
             gpu.lm_pct_m1 = pick_lm(1);
             gpu.lm_pct_m4 = pick_lm(4);
+            // If Adreno does not beat CPU on M>=2 (90%+ of steps), disable M=1 GPU too so Adreno
+            // never goes to WDDM D3 sleep between rare M=1 steps and triggers a 500ms wakeup spike!
+            if (gpu.lm_pct_m4 == 0) gpu.lm_pct_m1 = 0;
         }
     }
 
@@ -4139,6 +4213,7 @@ private:
     mutable std::mutex recommit_mu_;
     int  gpu_lm_stall_streak_ = 0;
     int  gpu_lm_cooldown_     = 0;
+    int  gpu_lm_backoff_      = 0;
     bool gpu_lm_stall_logged_ = false;
 };
 

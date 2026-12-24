@@ -291,12 +291,20 @@ public:
         const double t0 = std::max(10.0, step_ms[0]);
         const double t_prev = (step_obs[d] >= 2) ? step_ms[d] : (t0 * (1.0 + 0.34 * d));
         const double t_cur  = (step_obs[d + 1] >= 2) ? step_ms[d + 1] : (t0 * (1.0 + 0.34 * (d + 1)));
-        const double cost_ratio = std::clamp((t_cur - t_prev) / std::max(10.0, t_prev), 0.14, 0.70);
+        // Compare against BOTH immediate previous depth AND best observed lower depth (e.g. K=1!)
+        // so a noisy high T_2 never tricks d=2 into accepting an even slower K=3!
+        double best_prev_rate = e_prev / std::max(10.0, t_prev);
+        if (d >= 2 && step_obs[1] >= 2) {
+            double e1 = 1.0 + p_depth[0];
+            best_prev_rate = std::max(best_prev_rate, e1 / std::max(10.0, step_ms[1]));
+        }
         const double p_eff = std::clamp((double)p_k * conf_cal_, 0.02, 0.99);
         const double cum_after = cum_p_before * p_eff;
-        const double req = e_prev * cost_ratio;
-        const double min_floor = (d == 0) ? 0.30 : ((d == 1) ? 0.32 : 0.36);
-        const double max_ceil  = (d == 0) ? 0.70 : ((d == 1) ? 0.76 : 0.82);
+        const double req_from_best = best_prev_rate * t_cur - e_prev;
+        const double cost_ratio = std::clamp((t_cur - t_prev) / std::max(10.0, t_prev), 0.10, 0.95);
+        const double req = std::max(e_prev * cost_ratio, req_from_best);
+        const double min_floor = (d == 0) ? 0.22 : ((d == 1) ? 0.34 : 0.45);
+        const double max_ceil  = (d == 0) ? 0.65 : 1.01;
         const double thresh = std::clamp(req, min_floor, max_ceil);
         return cum_after >= thresh;
     }

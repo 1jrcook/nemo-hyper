@@ -44,6 +44,7 @@ struct CacheStats {
     uint64_t expert_hits       = 0;
     uint64_t expert_misses     = 0;
     uint64_t lookahead_hits    = 0;
+    uint64_t lookahead_issued  = 0;
     uint64_t s3_promotions     = 0;
     uint64_t s3_prob_evicts    = 0;
     uint64_t emb_l1_hits       = 0;
@@ -60,7 +61,7 @@ struct CacheStats {
     bool     using_ioring      = false;
 
     void reset_counters() {
-        expert_hits = expert_misses = lookahead_hits = s3_promotions = s3_prob_evicts = 0;
+        expert_hits = expert_misses = lookahead_hits = lookahead_issued = s3_promotions = s3_prob_evicts = 0;
         emb_l1_hits = emb_l1_misses = ssd_bytes_read = macro_bytes_read = 0;
         ssd_wait_ms = 0.0;
     }
@@ -297,8 +298,8 @@ public:
         clock_hand_ = 0;
 
         // Initialize Windows 11 native IORING (single-syscall batched NVMe reads + registered file handle).
-        // Note: Do NOT pre-pin 12+ GB pool_mem_ via BuildIoRingRegisterBuffers on UMA systems — locking
-        // 12 GB of non-pageable kernel MDLs starves Windows WDDM and triggers GPUVA paging on Adreno!
+        // Note: Do NOT pre-pin pool_mem_ via BuildIoRingRegisterBuffers on UMA systems — locking
+        // non-pageable kernel MDLs increases Windows WDDM GPUVA contention on Adreno without reducing SubmitIoRing!
         init_ioring();
 
         stats_.cached_slots      = num_slots_;
@@ -565,14 +566,20 @@ public:
                     hdr_w[1] == 1u && hdr_w[2] == total_experts_) {
                     if (std::fread(heat.data(), 4, total_experts_, f) == total_experts_) {
                         loaded = true;
-                        // Seed live global_heat_ + decaying lfu_heat_ with prior heatmap so Turn 1 protects the Zipf core!
+                        // v3.9 Log-Rank Zipf LFU Seeding: preserves true Zipf ordering for rank #1..#3500
+                        // (linear scaling crushed rank #500..#3394 down to 2, letting 2-hit noise evict the core!).
                         uint32_t max_h = 1;
                         for (uint32_t i = 0; i < total_experts_; ++i) if (heat[i] > max_h) max_h = heat[i];
+                        const double inv_log_max = 1.0 / std::log2(1.0 + (double)max_h);
                         const uint32_t mtp_b = (n_moe_layers_ > 0 ? (n_moe_layers_ - 1) : 0) * n_experts_;
                         for (uint32_t i = 0; i < total_experts_; ++i) {
                             global_heat_[i] = std::max(global_heat_[i], (heat[i] * 85u) / 100u);
-                            uint32_t scaled = (heat[i] > 0) ? std::max<uint32_t>(2u, (uint32_t)(((uint64_t)heat[i] * 48ULL) / max_h)) : 0u;
-                            if (i >= mtp_b && scaled < 12u) scaled = 12u;
+                            uint32_t scaled = 0u;
+                            if (heat[i] > 0) {
+                                double frac = std::log2(1.0 + (double)heat[i]) * inv_log_max;
+                                scaled = (uint32_t)std::clamp(8.0 + 56.0 * frac, 8.0, 64.0);
+                            }
+                            if (i >= mtp_b && scaled < 16u) scaled = 16u;
                             lfu_heat_[i] = std::max(lfu_heat_[i], (uint16_t)std::min<uint32_t>(scaled, 64u));
                         }
                     }
@@ -986,16 +993,16 @@ public:
     // Zero-memcpy S3-FIFO Cross-Layer Lookahead (Bank 2 -> pool_mem_ S-Probation, max 6 cold misses!)
     // STRICTLY NON-BLOCKING: skips if prior lookahead is still DMA-ing so CPU never stalls!
     // Mispredicted lookahead enters S with slot_freq=0 and evicts from S with ZERO M-core pollution!
-    bool begin_lookahead(uint32_t next_moe_layer, const int32_t* pred_eids, int count, int max_miss = 6) {
+    bool begin_lookahead(uint32_t next_moe_layer, const int32_t* pred_eids, int count, int max_miss = 10) {
         if (full_in_ram_ || count <= 0) return true;
         if (lookahead_active_) {
             poll_lookahead_nonblocking();
             if (lookahead_active_) return false; // Prior bank-2 DMA still finishing — never block CPU!
         }
 
-        const int la_max_miss = std::clamp(max_miss, 1, 10);
-        int capped = std::min(count, 16);
-        int32_t miss_eids[10];
+        const int la_max_miss = std::clamp(max_miss, 1, 12);
+        int capped = std::min(count, 32);
+        int32_t miss_eids[12];
         int n_miss = 0;
         for (int i = 0; i < capped && n_miss < la_max_miss; ++i) {
             uint32_t gid = next_moe_layer * n_experts_ + (uint32_t)pred_eids[i];
@@ -1008,6 +1015,7 @@ public:
 
         begin_prefetch_internal(next_moe_layer, miss_eids, n_miss, lookahead_batch_, true, 2, true);
         if (lookahead_batch_.n_pending > 0) {
+            stats_.lookahead_issued += (uint64_t)lookahead_batch_.n_pending;
             lookahead_active_ = true;
         } else {
             unpin_batch(lookahead_batch_);
@@ -1086,6 +1094,47 @@ public:
         batch.n_pending = rem_pending;
         batch.has_lookahead_dep = has_la;
         return n_out;
+    }
+
+    // v3.9 CQE-Streaming Wait: blocks ONLY until >= 1 expert in `batch` completes NVMe DMA,
+    // returning every newly landed expert immediately so 16 Oryon cores compute them in parallel
+    // while the remaining NVMe misses finish streaming!
+    int wait_ready_subset(PrefetchBatch& batch, int* out_wi) {
+        if (!out_wi || batch.count <= 0) return 0;
+        int nr = poll_ready_subset(batch, out_wi);
+        if (nr > 0 || (batch.n_pending <= 0 && !batch.has_lookahead_dep)) return nr;
+
+        auto t0 = std::chrono::steady_clock::now();
+        if ((batch.used_ioring || batch.has_lookahead_dep) && ioring_ready_) {
+            while (batch.n_pending > 0 || batch.has_lookahead_dep) {
+                UINT32 sub = 0;
+                fn_submit_ioring_(ioring_, 1, INFINITE, &sub);
+                nr = poll_ready_subset(batch, out_wi);
+                if (nr > 0) break;
+            }
+        } else {
+            if (batch.has_lookahead_dep) {
+                finish_and_release_lookahead();
+                nr = poll_ready_subset(batch, out_wi);
+            }
+            if (nr == 0 && batch.n_pending > 0) {
+                HANDLE evs[MAX_IO];
+                int nev = 0;
+                const int b = batch.bank;
+                for (int i = 0; i < batch.count; ++i) {
+                    if (!batch.executed[i] && batch.pending_idx[i] >= 0) {
+                        evs[nev++] = io_events_[b][batch.pending_idx[i]];
+                    }
+                }
+                if (nev > 0) {
+                    WaitForMultipleObjects((DWORD)std::min(nev, (int)MAXIMUM_WAIT_OBJECTS), evs, FALSE, INFINITE);
+                }
+                nr = poll_ready_subset(batch, out_wi);
+            }
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        stats_.ssd_wait_ms += ms;
+        return nr;
     }
 
     void finish_prefetch(PrefetchBatch& batch) {
@@ -1327,13 +1376,12 @@ private:
         ioring_ready_ = true;
     }
 
-    // Pre-register pool_mem_[0..active_slots_) with Win11 IORING (eliminates per-read MmProbeAndLockPages!)
-    // Falls back gracefully to smaller slab prefix or raw pointers if OS pinned-page quota declines.
-    void register_ioring_buffers() {
+        // Pre-register ONLY the first `max_slots` slabs (e.g. 512 slots = 1.71 GB) for zero-lock NVMe DMA!
+    void register_ioring_buffers_bounded(uint32_t max_slots) {
         ioring_reg_buf_slots_ = 0;
         if (!ioring_ready_ || !fn_reg_bufs_ || !pool_mem_ || active_slots_ == 0 || blob_bytes_ == 0) return;
         ioring_chunk_slots_ = std::max<uint32_t>(1u, std::min<uint32_t>(256u, (uint32_t)(1073741824ULL / blob_bytes_)));
-        uint32_t try_slots = active_slots_;
+        uint32_t try_slots = std::min(active_slots_, max_slots);
         while (try_slots >= 64u) {
             std::vector<IORING_BUFFER_INFO> bufs;
             for (uint32_t s = 0; s < try_slots; s += ioring_chunk_slots_) {
@@ -1351,19 +1399,19 @@ private:
                     SUCCEEDED(fn_pop_cqe_(ioring_, &cqe))) {
                     if (SUCCEEDED(cqe.ResultCode)) {
                         ioring_reg_buf_slots_ = try_slots;
-                        printf("[cache] IORING pre-registered %u buffer slabs (%zu chunks = %.2f GB zero-lock NVMe DMA!)\n",
+                        printf("[cache] IORING pre-registered %u hot-DMA slots (%zu chunks = %.2f GB zero-lock NVMe DMA!)\n",
                                try_slots, bufs.size(), (double)try_slots * (double)blob_bytes_ / 1e9);
                         return;
                     }
-                    if (try_slots == active_slots_) {
-                        fprintf(stderr, "[cache] Note: IORING full-pool RegisterBuffers declined (hr=0x%08lx), probing smaller quota...\n",
-                                (unsigned long)cqe.ResultCode);
-                    }
                 }
             }
-            if (try_slots <= 256u) break;
+            if (try_slots <= 64u) break;
             try_slots /= 2u;
         }
+    }
+
+    void register_ioring_buffers() {
+        register_ioring_buffers_bounded(active_slots_);
     }
 
     void unregister_ioring_buffers() {
@@ -1562,6 +1610,8 @@ private:
                     uint32_t nf = (uint32_t)slot_freq_[slot] + (is_mtp ? 4u : 1u);
                     slot_freq_[slot] = (uint16_t)std::min<uint32_t>(nf, 65535u);
                     // Zero-memcpy S3-FIFO promotion: 2nd real hit promotes S -> M via 1-byte flag flip!
+                    // (Combined with Log-Rank Zipf LFU Seeding in M, prompt-hot experts promote cleanly
+                    // without ever evicting the global Zipf core!)
                     if (slot_tier_[slot] == 0 && (slot_freq_[slot] >= 2u || is_mtp)) {
                         slot_tier_[slot] = 1;
                         if (s_count_ > 0) --s_count_;
@@ -1584,13 +1634,24 @@ private:
             batch.pending_idx[i] = -1;
         }
 
-        // Pass 2: Launch batched Win11 IORING (or Overlapped ReadFile fallback) directly into pool_mem_!
+        // Pass 2: Sort misses by ascending GID (LBA disk offset) for optimal NVMe NAND-plane coalescing,
+        // then launch batched Win11 IORING (or Overlapped ReadFile fallback) directly into pool_mem_!
+        int miss_order[MAX_IO];
+        int n_miss_order = 0;
+        for (int i = 0; i < batch.count; ++i) {
+            if (batch.ptrs[i] == nullptr) miss_order[n_miss_order++] = i;
+        }
+        if (n_miss_order > 1) {
+            std::sort(miss_order, miss_order + n_miss_order, [&](int a, int b_idx) {
+                return batch.gids[a] < batch.gids[b_idx];
+            });
+        }
         int io_idx = 0;
         if (ioring_ready_) {
             IORING_HANDLE_REF href = ioring_reg_file_ ? IoRingHandleRefFromIndex(0) : IoRingHandleRefFromHandle(hDirect_);
             int queued = 0;
-            for (int i = 0; i < batch.count; ++i) {
-                if (batch.ptrs[i] != nullptr) continue;
+            for (int mi = 0; mi < n_miss_order; ++mi) {
+                int i = miss_order[mi];
                 uint32_t gid = batch.gids[i];
                 uint8_t* dst = nullptr;
                 int32_t slot = -1;
@@ -1648,8 +1709,8 @@ private:
         }
 
         // Standard Win32 Overlapped fallback
-        for (int i = 0; i < batch.count; ++i) {
-            if (batch.ptrs[i] != nullptr) continue;
+        for (int mi = 0; mi < n_miss_order; ++mi) {
+            int i = miss_order[mi];
             uint32_t gid = batch.gids[i];
             uint8_t* dst = nullptr;
             int32_t slot = -1;
@@ -1748,6 +1809,9 @@ private:
     }
 
     // Grab an empty committed slot WITHOUT evicting any cached expert!
+    // v3.9c: Permanent warm core (put_in_main=true) allocates from the TOP down [active_slots_-1..reg],
+    // leaving the zero-lock IORING pre-registered prefix [0..ioring_reg_buf_slots_) dedicated to
+    // live S-Probation & streaming NVMe misses!
     int32_t alloc_free_slot_only(uint32_t new_gid, bool put_in_main, bool is_lookahead = false) {
         const uint32_t mtp_base = (n_moe_layers_ > 0 ? (n_moe_layers_ - 1) : 0) * n_experts_;
         const bool is_mtp = (new_gid >= mtp_base);
@@ -1758,6 +1822,15 @@ private:
                 slot_to_exp_[s] < 0 && !slot_pinned_[s] && !slot_inflight_[s]) {
                 return assign_slot(s, new_gid, is_mtp, put_in_main, is_lookahead);
             }
+        }
+        if (put_in_main && ioring_reg_buf_slots_ > 0 && free_limit_ > free_cursor_) {
+            while (free_limit_ > free_cursor_) {
+                int32_t s = (int32_t)(--free_limit_);
+                if (slot_committed_[s] && slot_to_exp_[s] < 0 && !slot_pinned_[s] && !slot_inflight_[s]) {
+                    return assign_slot(s, new_gid, is_mtp, put_in_main, is_lookahead);
+                }
+            }
+            return -1;
         }
         while (free_cursor_ < free_limit_) {
             int32_t s = (int32_t)(free_cursor_++);
@@ -1794,8 +1867,7 @@ private:
                     continue;
                 }
                 bool is_cand_mtp = ((uint32_t)ogid >= mtp_base);
-                // v3.8 Strict S3-FIFO: require >= 2 real hits in S (removed `ch >= 6` which over-promoted 88%
-                // of 1-hit cold misses into M and thrashed the protected Zipf core!).
+                // v3.9c Strict S3-FIFO: require >= 2 real hits in S + Log-Rank Zipf LFU protection in M!
                 if (is_cand_mtp || slot_freq_[cand] >= 2u) {
                     // Promote warm survivor S -> M (zero memcpy!)
                     slot_tier_[cand] = 1;

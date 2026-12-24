@@ -609,11 +609,12 @@ int main(int argc, char** argv) {
         printf("Generate : %d tok in %.1f ms (%.2f tok/s)\n", gm.predicted_n, gm.predicted_ms, gtps);
         printf("Spec     : %d / %d accepted (%.1f%%)\n", gm.spec_accepted, gm.spec_proposed,
                gm.spec_proposed > 0 ? 100.0 * gm.spec_accepted / gm.spec_proposed : 0.0);
-        printf("Cache    : %.1f%% hit | active=%u/%u | SSD wait %.1f ms | lookahead %llu | s3(prom %llu, ev %llu) | embL1 %llu/%llu | NPU q*=%d%%/%d%% dispatches %llu\n",
+        printf("Cache    : %.1f%% hit | active=%u/%u | SSD wait %.1f ms | lookahead %llu/%llu | s3(prom %llu, ev %llu) | embL1 %llu/%llu | NPU q*=%d%%/%d%% dispatches %llu\n",
                gm.expert_hit_pct,
                eng.model.store.active_slots(), eng.model.store.num_slots(),
                gm.ssd_wait_ms,
                (unsigned long long)eng.model.store.stats().lookahead_hits,
+               (unsigned long long)eng.model.store.stats().lookahead_issued,
                (unsigned long long)eng.model.store.stats().s3_promotions,
                (unsigned long long)eng.model.store.stats().s3_prob_evicts,
                (unsigned long long)eng.model.store.stats().emb_l1_hits,
