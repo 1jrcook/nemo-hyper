@@ -77,7 +77,9 @@ public:
     ~ExpertStore() { close(); }
 
     void close() {
+        wait_io_submit_done();
         drain_all_ioring();
+        stop_io_thread();
         unregister_ioring_buffers();
         release_macro_buffers();
         if (ioring_ && fn_close_ioring_) {
@@ -130,7 +132,7 @@ public:
         //   resident Tier 0 (minus MEM_DECOMMIT'd NPU-only weights) + Paged KV/GDP (~0.25 GB)
         //   + actual HTP0 VMEM (2.88 GB + 0.12 GB graphs = 3.00 GB)
         const double npu_gb   = reserve_npu_vmem
-            ? ((actual_npu_vmem_gb > 0.1) ? (actual_npu_vmem_gb + 0.12) : 3.00)
+            ? ((actual_npu_vmem_gb > 0.01) ? (actual_npu_vmem_gb + 0.12) : 3.00)
             : 0.0;
         const double fixed_gb = std::max(0.5, (hdr.tier0_size / 1e9) - reclaimed_tier0_gb) + 0.25 + npu_gb;
         MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
@@ -138,7 +140,7 @@ public:
         double avail_sys = (double)ms.ullAvailPhys / 1e9;
         double total_sys = (double)ms.ullTotalPhys / 1e9;
         double already_alloc_gb = std::max(0.5, (hdr.tier0_size / 1e9) - reclaimed_tier0_gb)
-            + (reserve_npu_vmem ? ((actual_npu_vmem_gb > 0.1) ? actual_npu_vmem_gb : 2.90) : 0.0);
+            + (reserve_npu_vmem ? ((actual_npu_vmem_gb > 0.01) ? actual_npu_vmem_gb : 2.90) : 0.0);
         const double os_headroom = (ram_budget_gb > 0.0) ? 1.15 : 2.0;
         double safe_cap = std::max(fixed_gb + 2.0,
             std::min(avail_sys + already_alloc_gb - (os_headroom + reserve_extra_gb),
@@ -314,7 +316,7 @@ public:
                (double)commit_bytes / 1e9, (double)hdr.tier1_size / 1e9,
                100.0 * (double)active_slots_ / (double)total_experts_,
                emb_ram_ ? "RAM" : (emb_l1_mem_ ? "NVMe+L1(13MB)" : "NVMe"),
-               ioring_ready_ ? "IORING" : "Overlapped",
+               ioring_ready_ ? "Async-IORING" : "Overlapped",
                run_in.c_str());
 
         if (full_in_ram_) {
@@ -626,6 +628,7 @@ public:
     // Returns number of experts newly loaded into RAM.
     int warm_preload_batch(const std::vector<uint32_t>& ranked, size_t& cursor, int batch_n = 16) {
         if (full_in_ram_ || cursor >= ranked.size() || hDirect_ == INVALID_HANDLE_VALUE) return 0;
+        wait_io_submit_done();
         if (lookahead_active_) finish_and_release_lookahead();
 
         std::vector<uint32_t> todo;
@@ -773,7 +776,7 @@ public:
         // Pass 2: Launch sequential batched NVMe reads (IORING or Overlapped fallback)
         int io_idx = 0;
         if (ioring_ready_) {
-            IORING_HANDLE_REF href = ioring_reg_file_ ? IoRingHandleRefFromIndex(0) : IoRingHandleRefFromHandle(hDirect_);
+            wait_io_submit_done();
             int queued = 0;
             for (int i = 0; i < w.count; ++i) {
                 if (w.ptrs[i] != nullptr) continue;
@@ -800,33 +803,17 @@ public:
                 cqe_done_[b][io_idx] = 0;
                 cqe_slot_map_[b][io_idx] = slot;
                 UINT_PTR ud = (UINT_PTR)(((uint64_t)b << 16) | (uint64_t)io_idx);
-                HRESULT hr = fn_read_file_(ioring_, href, ioring_buf_ref(slot, dst),
-                                           (UINT32)blob_bytes_, off, ud, IOSQE_FLAGS_NONE);
-                if (SUCCEEDED(hr)) {
-                    w.pending_idx[i] = io_idx;
-                    w.n_pending++;
-                    queued++;
-                    ioring_inflight_total_++;
-                } else {
-                    if (slot >= 0) slot_inflight_[slot] = 0;
-                    OVERLAPPED ov{};
-                    ov.Offset = (DWORD)(off & 0xFFFFFFFFULL);
-                    ov.OffsetHigh = (DWORD)(off >> 32);
-                    ov.hEvent = io_events_[b][io_idx];
-                    ResetEvent(io_events_[b][io_idx]);
-                    DWORD got = 0;
-                    if (!ReadFile(hDirect_, dst, (DWORD)blob_bytes_, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
-                        GetOverlappedResult(hDirect_, &ov, &got, TRUE);
-                    }
-                }
+                io_items_[queued++] = { b, io_idx, slot, dst, off, ud };
+                w.pending_idx[i] = io_idx;
+                w.n_pending++;
+                ioring_inflight_total_.fetch_add(1, std::memory_order_relaxed);
                 stats_.ssd_bytes_read   += blob_bytes_;
                 stats_.macro_bytes_read += blob_bytes_;
                 io_idx++;
             }
             if (queued > 0) {
-                UINT32 submitted = 0;
-                fn_submit_ioring_(ioring_, 0, 0, &submitted);
                 w.used_ioring = true;
+                enqueue_io_submit(queued);
             }
             return;
         }
@@ -881,6 +868,7 @@ public:
         const int b = w.io_bank;
         auto t0 = std::chrono::steady_clock::now();
         if (w.used_ioring && ioring_ready_) {
+            wait_io_submit_done();
             pump_ioring_cqes();
             while (true) {
                 int rem = 0;
@@ -1048,7 +1036,7 @@ public:
         if (!out_wi || batch.count <= 0) return 0;
         const int b = batch.bank;
         if (batch.used_ioring && ioring_ready_) {
-            pump_ioring_cqes();
+            if (is_io_submit_done()) pump_ioring_cqes();
         }
         if (batch.has_lookahead_dep && lookahead_active_) {
             poll_lookahead_nonblocking();
@@ -1106,6 +1094,12 @@ public:
 
         auto t0 = std::chrono::steady_clock::now();
         if ((batch.used_ioring || batch.has_lookahead_dep) && ioring_ready_) {
+            wait_io_submit_done();
+            nr = poll_ready_subset(batch, out_wi);
+            if (nr > 0 || (batch.n_pending <= 0 && !batch.has_lookahead_dep)) {
+                stats_.ssd_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return nr;
+            }
             while (batch.n_pending > 0 || batch.has_lookahead_dep) {
                 UINT32 sub = 0;
                 fn_submit_ioring_(ioring_, 1, INFINITE, &sub);
@@ -1143,6 +1137,7 @@ public:
         auto t0 = std::chrono::steady_clock::now();
 
         if ((batch.used_ioring || batch.has_lookahead_dep) && ioring_ready_) {
+            wait_io_submit_done();
             pump_ioring_cqes();
             while (true) {
                 int rem = 0;
@@ -1374,6 +1369,119 @@ private:
             }
         }
         ioring_ready_ = true;
+        start_io_thread();
+    }
+
+    // Dedicated Core 16/17 Background Async NVMe I/O Submitter Thread:
+    // Offloads BuildIoRingReadFile + SubmitIoRing(0,0) completely off the critical path
+    // so main thread + 16 Oryon cores launch Phase-A RAM hits in ~5 us!
+    void start_io_thread() {
+        stop_io_thread();
+        io_state_.store(0, std::memory_order_relaxed);
+        io_thread_ = std::thread([this]() { io_worker_loop(); });
+    }
+
+    void stop_io_thread() {
+        if (io_thread_.joinable()) {
+            io_state_.store(2, std::memory_order_release);
+            WakeByAddressAll(&io_state_);
+            io_thread_.join();
+        }
+        io_state_.store(0, std::memory_order_relaxed);
+    }
+
+    inline bool is_io_submit_done() const {
+        return io_state_.load(std::memory_order_acquire) != 1;
+    }
+
+    inline void wait_io_submit_done() const {
+        while (io_state_.load(std::memory_order_acquire) == 1) {
+            YieldProcessor();
+        }
+    }
+
+    inline void enqueue_io_submit(int count) {
+        io_item_count_ = count;
+        int prev = io_state_.exchange(1, std::memory_order_acq_rel);
+        if (prev == 3) {
+            WakeByAddressSingle(&io_state_);
+        }
+    }
+
+    void io_worker_loop() {
+        // Pin to dedicated Core 16 (Core 17 = Hexagon HTP0 FastRPC, Cores 0..15 = Oryon 16T pool!)
+        DWORD_PTR mask = (1ULL << 16);
+        SetThreadAffinityMask(GetCurrentThread(), mask);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+        while (true) {
+            int st = io_state_.load(std::memory_order_acquire);
+            if (st == 0) {
+                // Hybrid short spin (~150 us) for sub-microsecond wakeup during active generation
+                for (int sp = 0; sp < 8000; ++sp) {
+                    YieldProcessor();
+                    st = io_state_.load(std::memory_order_acquire);
+                    if (st != 0) break;
+                }
+            }
+            if (st == 0) {
+                int expected = 0;
+                if (io_state_.compare_exchange_strong(expected, 3,
+                                                      std::memory_order_acq_rel,
+                                                      std::memory_order_acquire)) {
+                    int wait_val = 3;
+                    WaitOnAddress(&io_state_, &wait_val, sizeof(int), INFINITE);
+                    expected = 3;
+                    io_state_.compare_exchange_strong(expected, 0,
+                                                      std::memory_order_acq_rel,
+                                                      std::memory_order_acquire);
+                }
+                continue;
+            }
+            if (st == 2) break;
+            if (st != 1) continue;
+
+            int queued = 0;
+            const int n = io_item_count_;
+            const int split_k = (n >= 4) ? 2 : 0; // 2-Stage Pipelined Submit: ring NVMe doorbell early for first 2 experts!
+            IORING_HANDLE_REF href = ioring_reg_file_ ? IoRingHandleRefFromIndex(0) : IoRingHandleRefFromHandle(hDirect_);
+            for (int k = 0; k < n; ++k) {
+                const IoSubmitItem& it = io_items_[k];
+                HRESULT hr = fn_read_file_(ioring_, href, ioring_buf_ref(it.slot, it.dst),
+                                           (UINT32)blob_bytes_, it.off, it.ud, IOSQE_FLAGS_NONE);
+                if (SUCCEEDED(hr)) {
+                    queued++;
+                    if (split_k > 0 && k + 1 == split_k) {
+                        UINT32 submitted = 0;
+                        fn_submit_ioring_(ioring_, 0, 0, &submitted);
+                        queued = 0;
+                    }
+                } else {
+                    if (ioring_inflight_total_.load(std::memory_order_relaxed) > 0) {
+                        ioring_inflight_total_.fetch_sub(1, std::memory_order_relaxed);
+                    }
+                    OVERLAPPED ov{};
+                    ov.Offset = (DWORD)(it.off & 0xFFFFFFFFULL);
+                    ov.OffsetHigh = (DWORD)(it.off >> 32);
+                    ov.hEvent = io_events_[it.bank][it.io_idx];
+                    ResetEvent(io_events_[it.bank][it.io_idx]);
+                    DWORD got = 0;
+                    if (!ReadFile(hDirect_, it.dst, (DWORD)blob_bytes_, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
+                        GetOverlappedResult(hDirect_, &ov, &got, TRUE);
+                    }
+                    cqe_done_[it.bank][it.io_idx] = 1;
+                    if (it.slot >= 0) slot_inflight_[it.slot] = 0;
+                }
+            }
+            if (queued > 0) {
+                UINT32 submitted = 0;
+                fn_submit_ioring_(ioring_, 0, 0, &submitted);
+            }
+            int exp1 = 1;
+            io_state_.compare_exchange_strong(exp1, 0,
+                                              std::memory_order_release,
+                                              std::memory_order_relaxed);
+        }
     }
 
         // Pre-register ONLY the first `max_slots` slabs (e.g. 512 slots = 1.71 GB) for zero-lock NVMe DMA!
@@ -1449,7 +1557,9 @@ private:
                             b, idx, (unsigned long)cqe.ResultCode);
                 }
                 cqe_done_[b][idx] = 1;
-                if (ioring_inflight_total_ > 0) --ioring_inflight_total_;
+                if (ioring_inflight_total_.load(std::memory_order_relaxed) > 0) {
+                    ioring_inflight_total_.fetch_sub(1, std::memory_order_relaxed);
+                }
                 int32_t s = cqe_slot_map_[b][idx];
                 if (s >= 0 && (uint32_t)s < num_slots_) slot_inflight_[s] = 0;
             }
@@ -1457,6 +1567,7 @@ private:
     }
 
     void wait_ioring_bank(int b, PrefetchBatch& batch) {
+        wait_io_submit_done();
         pump_ioring_cqes();
         while (true) {
             int rem = 0;
@@ -1482,7 +1593,8 @@ private:
 
     void drain_all_ioring() {
         if (!ioring_ready_) return;
-        while (ioring_inflight_total_ > 0) {
+        wait_io_submit_done();
+        while (ioring_inflight_total_.load(std::memory_order_relaxed) > 0) {
             UINT32 sub = 0;
             if (FAILED(fn_submit_ioring_(ioring_, 1, 2000, &sub))) break;
             pump_ioring_cqes();
@@ -1492,6 +1604,7 @@ private:
     void poll_lookahead_nonblocking() {
         if (!lookahead_active_) return;
         if (lookahead_batch_.used_ioring && ioring_ready_) {
+            if (!is_io_submit_done()) return;
             pump_ioring_cqes();
             int rem = 0;
             for (int i = 0; i < lookahead_batch_.count; ++i) {
@@ -1648,7 +1761,8 @@ private:
         }
         int io_idx = 0;
         if (ioring_ready_) {
-            IORING_HANDLE_REF href = ioring_reg_file_ ? IoRingHandleRefFromIndex(0) : IoRingHandleRefFromHandle(hDirect_);
+            if (n_miss_order == 0) return;
+            wait_io_submit_done();
             int queued = 0;
             for (int mi = 0; mi < n_miss_order; ++mi) {
                 int i = miss_order[mi];
@@ -1677,33 +1791,16 @@ private:
                 cqe_done_[b][io_idx] = 0;
                 cqe_slot_map_[b][io_idx] = slot;
                 UINT_PTR ud = (UINT_PTR)(((uint64_t)b << 16) | (uint64_t)io_idx);
-                HRESULT hr = fn_read_file_(ioring_, href, ioring_buf_ref(slot, dst),
-                                           (UINT32)blob_bytes_, off, ud, IOSQE_FLAGS_NONE);
-                if (SUCCEEDED(hr)) {
-                    batch.pending_idx[i] = io_idx;
-                    batch.n_pending++;
-                    queued++;
-                    ioring_inflight_total_++;
-                } else {
-                    if (slot >= 0) slot_inflight_[slot] = 0;
-                    OVERLAPPED ov{};
-                    ov.Offset = (DWORD)(off & 0xFFFFFFFFULL);
-                    ov.OffsetHigh = (DWORD)(off >> 32);
-                    ov.hEvent = io_events_[b][io_idx];
-                    ResetEvent(io_events_[b][io_idx]);
-                    DWORD got = 0;
-                    if (!ReadFile(hDirect_, dst, (DWORD)blob_bytes_, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
-                        GetOverlappedResult(hDirect_, &ov, &got, TRUE);
-                    }
-                    batch.n_ready++;
-                }
+                io_items_[queued++] = { b, io_idx, slot, dst, off, ud };
+                batch.pending_idx[i] = io_idx;
+                batch.n_pending++;
+                ioring_inflight_total_.fetch_add(1, std::memory_order_relaxed);
                 stats_.ssd_bytes_read += blob_bytes_;
                 io_idx++;
             }
             if (queued > 0) {
-                UINT32 submitted = 0;
-                fn_submit_ioring_(ioring_, 0, 0, &submitted);
                 batch.used_ioring = true;
+                enqueue_io_submit(queued);
             }
             return;
         }
@@ -1978,9 +2075,23 @@ private:
     bool     ioring_reg_file_ = false;
     uint32_t ioring_reg_buf_slots_ = 0;
     uint32_t ioring_chunk_slots_ = 256;
-    int      ioring_inflight_total_ = 0;
+    std::atomic<int> ioring_inflight_total_{0};
     uint8_t  cqe_done_[NUM_BANKS][MAX_IO]{};
     int32_t  cqe_slot_map_[NUM_BANKS][MAX_IO]{};
+
+    // Dedicated Core 16/17 background async IORING submitter state
+    struct IoSubmitItem {
+        int      bank;
+        int      io_idx;
+        int32_t  slot;
+        uint8_t* dst;
+        uint64_t off;
+        UINT_PTR ud;
+    };
+    IoSubmitItem      io_items_[MAX_IO]{};
+    int               io_item_count_ = 0;
+    std::atomic<int>  io_state_{0}; // 0=idle_spin, 3=sleeping(WaitOnAddress), 1=work, 2=stop
+    std::thread       io_thread_;
 
     HRESULT (WINAPI* fn_create_ioring_)(IORING_VERSION, IORING_CREATE_FLAGS, UINT32, UINT32, HIORING*) = nullptr;
     HRESULT (WINAPI* fn_close_ioring_)(HIORING) = nullptr;

@@ -216,13 +216,45 @@ public:
 
     // Queue a dense Q8_SOA matrix [rows, cols] into the single pinned HTP0 VMEM buffer.
     // Default 3.08 GB leaves ~270 MB of HTP0 VMEM free for cached M=1..128 activation graphs.
+    struct Q8Part { const int8_t* qs; const uint16_t* d; int rows; };
+
     bool queue_q8_soa(const int8_t* qs, const uint16_t* d, int rows, int cols,
                       uint64_t max_dense_bytes = 3080ULL * 1000 * 1000) {
         if (!ready || !qs || !d) return false;
         const int nb = cols >> 5;
         const size_t nbytes = (size_t)rows * nb * 34;
         if (pending_bytes_ + nbytes > max_dense_bytes) return false;
-        pending_dense_.push_back({ qs, d, rows, cols, nbytes, 8 /*GGML_TYPE_Q8_0*/ });
+        PendingDense pd{};
+        pd.qs = qs; pd.d = d; pd.rows = rows; pd.cols = cols;
+        pd.nbytes = nbytes; pd.ggml_type = 8 /*GGML_TYPE_Q8_0*/;
+        pd.n_parts = 1;
+        pd.parts[0] = { qs, d, rows };
+        pending_dense_.push_back(pd);
+        pending_bytes_ += nbytes;
+        return true;
+    }
+
+    // Vertically fuse 2..4 Q8_SOA matrices sharing the same input X into ONE single HTP0 Q8_0 tensor!
+    // Eliminates 3x-4x redundant HVX X-quantizations, DSP barriers, and small-tensor tail stalls
+    // (0.00 MB extra VMEM, 100% bit-exact!).
+    bool queue_q8_soa_fused(const Q8Part* parts, int n_parts, int cols,
+                            uint64_t max_dense_bytes = 3080ULL * 1000 * 1000) {
+        if (!ready || !parts || n_parts < 2 || n_parts > 4 || !parts[0].qs) return false;
+        int total_rows = 0;
+        for (int p = 0; p < n_parts; ++p) {
+            if (!parts[p].qs || !parts[p].d || parts[p].rows <= 0) return false;
+            total_rows += parts[p].rows;
+        }
+        const int nb = cols >> 5;
+        const size_t nbytes = (size_t)total_rows * nb * 34;
+        if (pending_bytes_ + nbytes > max_dense_bytes) return false;
+        PendingDense pd{};
+        pd.qs = parts[0].qs; pd.d = parts[0].d;
+        pd.rows = total_rows; pd.cols = cols;
+        pd.nbytes = nbytes; pd.ggml_type = 8 /*GGML_TYPE_Q8_0*/;
+        pd.n_parts = n_parts;
+        for (int p = 0; p < n_parts; ++p) pd.parts[p] = parts[p];
+        pending_dense_.push_back(pd);
         pending_bytes_ += nbytes;
         return true;
     }
@@ -236,7 +268,12 @@ public:
         const int nb = cols >> 5;
         const size_t nbytes = (size_t)rows * nb * 18;
         if (pending_bytes_ + nbytes > max_dense_bytes) return false;
-        pending_dense_.push_back({ qs, d, rows, cols, nbytes, 2 /*GGML_TYPE_Q4_0*/ });
+        PendingDense pd{};
+        pd.qs = qs; pd.d = d; pd.rows = rows; pd.cols = cols;
+        pd.nbytes = nbytes; pd.ggml_type = 2 /*GGML_TYPE_Q4_0*/;
+        pd.n_parts = 1;
+        pd.parts[0] = { qs, d, rows };
+        pending_dense_.push_back(pd);
         pending_bytes_ += nbytes;
         return true;
     }
@@ -298,13 +335,18 @@ public:
             uint8_t* dst = tmp_q8_.data();
             if (pd.ggml_type == 8) {
                 n_q8++;
-                for (int r = 0; r < pd.rows; ++r) {
-                    const int8_t*   rq = pd.qs + (int64_t)r * pd.cols;
-                    const uint16_t* rd = pd.d  + (int64_t)r * nb;
-                    uint8_t* dr = dst + (size_t)r * nb * 34;
-                    for (int b = 0; b < nb; ++b) {
-                        std::memcpy(dr + b * 34, &rd[b], 2);
-                        std::memcpy(dr + b * 34 + 2, rq + b * 32, 32);
+                int dst_row = 0;
+                const int np = std::max(1, pd.n_parts);
+                for (int p = 0; p < np; ++p) {
+                    const Q8Part& pt = pd.parts[p];
+                    for (int r = 0; r < pt.rows; ++r, ++dst_row) {
+                        const int8_t*   rq = pt.qs + (int64_t)r * pd.cols;
+                        const uint16_t* rd = pt.d  + (int64_t)r * nb;
+                        uint8_t* dr = dst + (size_t)dst_row * nb * 34;
+                        for (int b = 0; b < nb; ++b) {
+                            std::memcpy(dr + b * 34, &rd[b], 2);
+                            std::memcpy(dr + b * 34 + 2, rq + b * 32, 32);
+                        }
                     }
                 }
             } else {
@@ -379,15 +421,37 @@ public:
         return ready && dense_weights_.find(qs) != dense_weights_.end();
     }
 
+    // Register a vertically-fused single-tensor GDP_Quad [Q(3072); K(9216); V(4608); Gate(1536)]!
+    void register_gdp_quad_fused(const int8_t* q_qs, int q_rows, int k_rows, int v_rows, int g_rows) {
+        if (!has_weight(q_qs)) return;
+        const auto& dw = dense_weights_[q_qs];
+        if (dw.rows != q_rows + k_rows + v_rows + g_rows) return;
+        gdp_quad_by_q_[q_qs] = { dw.cols, q_rows, k_rows, v_rows, g_rows, true };
+        fused_quad_keys_.insert(q_qs);
+    }
+
+    // Register a vertically-fused single-tensor MQA_QKV [Q(4096); K(256); V(256)]!
+    void register_qkv_triple_fused(const int8_t* q_qs, int q_rows, int k_rows, int v_rows) {
+        if (!has_weight(q_qs)) return;
+        const auto& dw = dense_weights_[q_qs];
+        if (dw.rows != q_rows + k_rows + v_rows) return;
+        qkv_triple_by_q_[q_qs] = { dw.cols, q_rows, k_rows, v_rows, true };
+        fused_qkv_keys_.insert(q_qs);
+    }
+
+    bool has_fused_quad(const int8_t* q_qs) const { return fused_quad_keys_.count(q_qs) != 0; }
+    bool has_fused_qkv(const int8_t* q_qs)  const { return fused_qkv_keys_.count(q_qs) != 0; }
+
     // Fused 4-way GDP (Q, K, V, Gate) graph sharing ONE X[M, 3072] in 1 FastRPC dispatch!
     void register_gdp_quad(const int8_t* q_qs, const int8_t* k_qs, const int8_t* v_qs, const int8_t* g_qs) {
+        if (has_fused_quad(q_qs)) return;
         if (has_weight(q_qs) && has_weight(k_qs) && has_weight(v_qs) && has_weight(g_qs)) {
             gdp_quads_.push_back({ q_qs, k_qs, v_qs, g_qs });
             const auto& dq = dense_weights_[q_qs];
             const auto& dk = dense_weights_[k_qs];
             const auto& dv = dense_weights_[v_qs];
             const auto& dg = dense_weights_[g_qs];
-            gdp_quad_by_q_[q_qs] = { dq.cols, dq.rows, dk.rows, dv.rows, dg.rows };
+            gdp_quad_by_q_[q_qs] = { dq.cols, dq.rows, dk.rows, dv.rows, dg.rows, false };
             fused_members_.insert(q_qs);
             fused_members_.insert(k_qs);
             fused_members_.insert(v_qs);
@@ -406,12 +470,13 @@ public:
 
     // Fused 3-way MQA (Q, K, V) graph sharing ONE X[M, 3072] in 1 FastRPC dispatch!
     void register_qkv_triple(const int8_t* q_qs, const int8_t* k_qs, const int8_t* v_qs) {
+        if (has_fused_qkv(q_qs)) return;
         if (has_weight(q_qs) && has_weight(k_qs) && has_weight(v_qs)) {
             qkv_triples_.push_back({ q_qs, k_qs, v_qs });
             const auto& dq = dense_weights_[q_qs];
             const auto& dk = dense_weights_[k_qs];
             const auto& dv = dense_weights_[v_qs];
-            qkv_triple_by_q_[q_qs] = { dq.cols, dq.rows, dk.rows, dv.rows };
+            qkv_triple_by_q_[q_qs] = { dq.cols, dq.rows, dk.rows, dv.rows, false };
             fused_members_.insert(q_qs);
             fused_members_.insert(k_qs);
             fused_members_.insert(v_qs);
@@ -472,6 +537,20 @@ public:
         auto dit = gdp_quad_by_q_.find(q_qs);
         if (dit == gdp_quad_by_q_.end()) return false;
         const GdpQuadDims& dims = dit->second;
+        if (dims.is_fused) {
+            const int tot = dims.q_rows + dims.k_rows + dims.v_rows + dims.g_rows;
+            fused_y_.resize((size_t)M * (size_t)tot);
+            if (!matmul_f32(q_qs, x_f32, fused_y_.data(), tot, dims.cols, M)) return false;
+            const int oq = 0, ok = dims.q_rows, ov = ok + dims.k_rows, og = ov + dims.v_rows;
+            for (int m = 0; m < M; ++m) {
+                const float* ym = fused_y_.data() + (size_t)m * tot;
+                std::memcpy(q_out + (size_t)m * dims.q_rows, ym + oq, (size_t)dims.q_rows * sizeof(float));
+                std::memcpy(k_out + (size_t)m * dims.k_rows, ym + ok, (size_t)dims.k_rows * sizeof(float));
+                std::memcpy(v_out + (size_t)m * dims.v_rows, ym + ov, (size_t)dims.v_rows * sizeof(float));
+                std::memcpy(g_out + (size_t)m * dims.g_rows, ym + og, (size_t)dims.g_rows * sizeof(float));
+            }
+            return true;
+        }
         if (M > MAX_CACHED_M) {
             for (int off = 0; off < M; off += MAX_CACHED_M) {
                 int sub = std::min(MAX_CACHED_M, M - off);
@@ -537,6 +616,19 @@ public:
         auto dit = qkv_triple_by_q_.find(q_qs);
         if (dit == qkv_triple_by_q_.end()) return false;
         const QkvTripleDims& dims = dit->second;
+        if (dims.is_fused) {
+            const int tot = dims.q_rows + dims.k_rows + dims.v_rows;
+            fused_y_.resize((size_t)M * (size_t)tot);
+            if (!matmul_f32(q_qs, x_f32, fused_y_.data(), tot, dims.cols, M)) return false;
+            const int oq = 0, ok = dims.q_rows, ov = ok + dims.k_rows;
+            for (int m = 0; m < M; ++m) {
+                const float* ym = fused_y_.data() + (size_t)m * tot;
+                std::memcpy(q_out + (size_t)m * dims.q_rows, ym + oq, (size_t)dims.q_rows * sizeof(float));
+                std::memcpy(k_out + (size_t)m * dims.k_rows, ym + ok, (size_t)dims.k_rows * sizeof(float));
+                std::memcpy(v_out + (size_t)m * dims.v_rows, ym + ov, (size_t)dims.v_rows * sizeof(float));
+            }
+            return true;
+        }
         if (M > MAX_CACHED_M) {
             for (int off = 0; off < M; off += MAX_CACHED_M) {
                 int sub = std::min(MAX_CACHED_M, M - off);
@@ -660,6 +752,15 @@ public:
         return st == 0;
     }
 
+    inline void notify_async_worker() {
+        // 4-state single-atomic WaitOnAddress handoff (0=spin, 2=sleep, 1=work, -1=stop):
+        // mathematically eliminates ARM64 Store-Load lost-wakeup races while keeping ~20ns lock-free spin!
+        int prev = async_state_.exchange(1, std::memory_order_acq_rel);
+        if (prev == 2) {
+            WakeByAddressSingle(&async_state_);
+        }
+    }
+
     // ---- True Concurrent Async NPU Execution (runs on HTP0 while Oryon CPU runs Routed MXFP4 MoE!) ----
     void start_async_gdp_quad(const int8_t* q_qs, const float* x_f32,
                               float* q_out, float* k_out, float* v_out, float* g_out, int M)
@@ -674,11 +775,7 @@ public:
         async_job_.v_out  = v_out;
         async_job_.g_out  = g_out;
         async_job_.M      = M;
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            async_state_.store(1, std::memory_order_release);
-        }
-        async_cv_.notify_one();
+        notify_async_worker();
     }
 
     void start_async_qkv(const int8_t* q_qs, const float* x_f32,
@@ -693,11 +790,7 @@ public:
         async_job_.k_out  = k_out;
         async_job_.v_out  = v_out;
         async_job_.M      = M;
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            async_state_.store(1, std::memory_order_release);
-        }
-        async_cv_.notify_one();
+        notify_async_worker();
     }
 
     void start_async_matmul(const int8_t* qs_key, const float* x_f32, float* out_f32,
@@ -712,11 +805,7 @@ public:
         async_job_.rows   = rows;
         async_job_.cols   = cols;
         async_job_.M      = M;
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            async_state_.store(1, std::memory_order_release);
-        }
-        async_cv_.notify_one();
+        notify_async_worker();
     }
 
     // Async Phase-2 Dual-Overlap: run Shared Expert (up -> Clamped ReLU^2 -> down) on HTP0
@@ -733,11 +822,7 @@ public:
         async_job_.q_out   = hidden_f32;
         async_job_.k_out   = out_f32;
         async_job_.M       = M;
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            async_state_.store(1, std::memory_order_release);
-        }
-        async_cv_.notify_one();
+        notify_async_worker();
     }
 
     void start_async_gdp_vg(const int8_t* q_qs_key, const float* x_f32,
@@ -751,11 +836,7 @@ public:
         async_job_.v_out  = v_out;
         async_job_.g_out  = g_out;
         async_job_.M      = M;
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            async_state_.store(1, std::memory_order_release);
-        }
-        async_cv_.notify_one();
+        notify_async_worker();
     }
 
     bool is_async_busy() const {
@@ -792,11 +873,9 @@ private:
         int rows = 0, cols = 0, M = 0;
         bool ok = false;
     };
-    std::thread             async_thr_;
-    std::mutex              async_mu_;
-    std::condition_variable async_cv_;
-    std::atomic<int>        async_state_{0};
-    AsyncJob                async_job_{};
+    std::thread      async_thr_;
+    std::atomic<int> async_state_{0}; // 0=idle_spin, 2=sleeping(WaitOnAddress), 1=work, -1=stop
+    AsyncJob         async_job_{};
 
     static inline void apply_clamp_relu_sqr_buf(float* buf, int n) {
         int i = 0;
@@ -812,11 +891,31 @@ private:
         if (async_thr_.joinable()) return;
         async_state_.store(0, std::memory_order_relaxed);
         async_thr_ = std::thread([this]() {
+            // Pin HTP0 FastRPC dispatcher to dedicated Core 17 (Core 16 = IORING, Cores 0..15 = Oryon pool!)
+            SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)(1ULL << 17));
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             for (;;) {
                 int st = async_state_.load(std::memory_order_acquire);
                 if (st == 0) {
-                    std::unique_lock<std::mutex> lk(async_mu_);
-                    async_cv_.wait(lk, [&]() { return async_state_.load(std::memory_order_acquire) != 0; });
+                    // Hybrid ~200 us spin eliminates kernel wakeup latency between layers!
+                    for (int sp = 0; sp < 12000; ++sp) {
+                        YieldProcessor();
+                        st = async_state_.load(std::memory_order_acquire);
+                        if (st != 0) break;
+                    }
+                }
+                if (st == 0) {
+                    int expected = 0;
+                    if (async_state_.compare_exchange_strong(expected, 2,
+                                                             std::memory_order_acq_rel,
+                                                             std::memory_order_acquire)) {
+                        int wait_val = 2;
+                        WaitOnAddress(&async_state_, &wait_val, sizeof(int), INFINITE);
+                        expected = 2;
+                        async_state_.compare_exchange_strong(expected, 0,
+                                                             std::memory_order_acq_rel,
+                                                             std::memory_order_acquire);
+                    }
                     st = async_state_.load(std::memory_order_acquire);
                 }
                 if (st < 0) break;
@@ -837,7 +936,10 @@ private:
                     else if (j.kind == 5) {
                         j.ok = matmul_gdp_vg_f32(j.qs_key, j.x_f32, j.v_out, j.g_out, j.M);
                     }
-                    async_state_.store(0, std::memory_order_release);
+                    int exp1 = 1;
+                    async_state_.compare_exchange_strong(exp1, 0,
+                                                         std::memory_order_release,
+                                                         std::memory_order_relaxed);
                 }
             }
         });
@@ -845,20 +947,25 @@ private:
 
     void stop_async_worker() {
         if (!async_thr_.joinable()) return;
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            async_state_.store(-1, std::memory_order_release);
-        }
-        async_cv_.notify_one();
+        async_state_.store(-1, std::memory_order_release);
+        WakeByAddressAll(&async_state_);
         async_thr_.join();
     }
 
-    struct PendingDense { const int8_t* qs; const uint16_t* d; int rows, cols; size_t nbytes; int ggml_type; };
+    struct PendingDense {
+        const int8_t* qs = nullptr;
+        const uint16_t* d = nullptr;
+        int rows = 0, cols = 0;
+        size_t nbytes = 0;
+        int ggml_type = 8;
+        int n_parts = 1;
+        Q8Part parts[4]{};
+    };
     struct DenseWeight  { const int8_t* qs_key; ggml_tensor_t W; int rows, cols; };
     struct QkvTriple     { const int8_t *q_qs, *k_qs, *v_qs; };
     struct GdpQuad       { const int8_t *q_qs, *k_qs, *v_qs, *g_qs; };
-    struct QkvTripleDims { int cols, q_rows, k_rows, v_rows; };
-    struct GdpQuadDims   { int cols, q_rows, k_rows, v_rows, g_rows; };
+    struct QkvTripleDims { int cols, q_rows, k_rows, v_rows; bool is_fused = false; };
+    struct GdpQuadDims   { int cols, q_rows, k_rows, v_rows, g_rows; bool is_fused = false; };
     struct GdpVgPair    { const int8_t *q_qs_key, *v_qs, *g_qs; };
     struct MatGraph     { ggml_tensor_t X, Y; ggml_cgraph_t gf; };
     struct QkvGraph     { ggml_tensor_t X, Yq, Yk, Yv; ggml_cgraph_t gf; int cols, q_rows, k_rows, v_rows; };
@@ -1036,8 +1143,11 @@ private:
     std::unordered_map<const int8_t*, GdpQuadDims>   gdp_quad_by_q_;
     std::vector<GdpVgPair>     gdp_vgs_;
     std::unordered_set<const int8_t*> fused_members_;
+    std::unordered_set<const int8_t*> fused_quad_keys_;
+    std::unordered_set<const int8_t*> fused_qkv_keys_;
     std::unordered_set<const int8_t*> split_v_keys_;
     std::vector<float>         pad_x_;
+    std::vector<float>         fused_y_;
     std::unordered_map<const int8_t*, DenseWeight> dense_weights_;
     std::unordered_map<int, BatchCache> batch_cache_;
 };

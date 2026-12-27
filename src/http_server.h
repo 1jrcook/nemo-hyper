@@ -66,7 +66,7 @@ struct ServerConfig {
     std::string spec_mode             = "auto";
     int         draft_rows            = 3;
     bool        enable_lookahead      = true;
-    bool        enable_gpu            = false; // Opt-in experimental Adreno Vulkan (--gpu); Oryon+HTP0 is empirically fastest on Snapdragon X2!
+    bool        enable_gpu            = true;  // v4.0 Default ON: Driver 32.0.187.1 Native UMA + q8_v3 Tri-Engine (--no-gpu fallback)!
     std::string mmproj_path;
     int64_t     vision_max_pixels     = 2371600; // 1540 x 1540
     int64_t     vision_default_pixels = 784000;  // ~1000 merged tokens
@@ -2636,7 +2636,7 @@ private:
                 "\",\"slots\":" + std::to_string(eng.cfg.max_slots) +
                 ",\"slots_active\":" + std::to_string(eng.active_slot_count()) +
                 ",\"parked\":" + std::string(eng.is_parked() ? "true" : "false") +
-                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"3.8\"}";
+                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"4.0\"}";
             net_send_json(cs, 200, body_j);
             return;
         }

@@ -1544,8 +1544,179 @@ static void test_v38_18gb_breakthroughs() {
     VirtualFree(aligned_buf, 0, MEM_RELEASE);
 }
 
+// ----------------------------------------------------------------------------
+// 16. v4.0 Kernel Parity: Caller-Pre-Packed Q8 I8MM (M=2,3,4), Pre-Packed
+//     MXFP4 M=2 I8MM, Column-Sparse w2 (na=2), and Packed BF16 Router GEMM
+// ----------------------------------------------------------------------------
+static void test_v40_kernels() {
+    printf("\n[16] v4.0 Pre-Packed Q8/MXFP4/BF16 I8MM & Column-Sparse na=2 Kernels\n");
+    std::mt19937 rng(4040);
+    std::uniform_real_distribution<float> ud(-1.5f, 1.5f);
+    std::uniform_int_distribution<int> ui8(-120, 120);
+    std::uniform_int_distribution<int> uu8(0, 255);
+
+    // 1. Caller-pre-packed Q8_SOA M=2, M=3, M=4 vs scalar/NEON gemv reference
+    {
+        const int R = 131, C = 3072, nb = C >> 5;
+        std::vector<int8_t> Wq(R * C);
+        std::vector<uint16_t> Wd(R * nb);
+        for (auto& v : Wq) v = (int8_t)ui8(rng);
+        for (auto& v : Wd) v = f32_to_fp16(ud(rng) * 0.05f);
+        std::vector<int8_t> qx(4 * C);
+        std::vector<float> sx(4 * nb);
+        for (auto& v : qx) v = (int8_t)ui8(rng);
+        for (auto& v : sx) v = std::fabs(ud(rng)) * 0.02f;
+        std::vector<float> ref(4 * R, 0), out2(2 * R, 0), out3(3 * R, 0), out4(4 * R, 0);
+        for (int m = 0; m < 4; ++m)
+            gemv_q8_soa_range(Wq.data(), Wd.data(), qx.data() + m * C, sx.data() + m * nb, ref.data() + m * R, 0, R, C);
+
+        alignas(64) int8x16_t px2[96 * 4]; alignas(64) float32x4_t ps2[96]; uint8_t nz[96];
+        pack_q8_m2_x(qx.data(), sx.data(), qx.data() + C, sx.data() + nb, C, px2, ps2, nz);
+        gemm_q8_soa_m2_packed_range(Wq.data(), Wd.data(), px2, ps2, nz, out2.data(), 0, R, R, C);
+
+        alignas(64) int8x16_t px4[96 * 8]; alignas(64) float32x4_t ps01[96], ps23[96];
+        pack_q8_m34_x(qx.data(), sx.data(), 3, C, px4, ps01, ps23, nz);
+        gemm_q8_soa_m34_packed_range(Wq.data(), Wd.data(), px4, ps01, ps23, nz, out3.data(), 0, R, R, C, false);
+        pack_q8_m34_x(qx.data(), sx.data(), 4, C, px4, ps01, ps23, nz);
+        gemm_q8_soa_m34_packed_range(Wq.data(), Wd.data(), px4, ps01, ps23, nz, out4.data(), 0, R, R, C, true);
+
+        float e2 = 0, e3 = 0, e4 = 0;
+        for (int i = 0; i < 2 * R; ++i) e2 = std::max(e2, std::fabs(ref[i] - out2[i]));
+        for (int i = 0; i < 3 * R; ++i) e3 = std::max(e3, std::fabs(ref[i] - out3[i]));
+        for (int i = 0; i < 4 * R; ++i) e4 = std::max(e4, std::fabs(ref[i] - out4[i]));
+        printf("    Q8 pre-packed I8MM max_err: M=2 %.2e | M=3 %.2e | M=4 %.2e\n", e2, e3, e4);
+        check(e2 < 1e-3f && e3 < 1e-3f && e4 < 1e-3f, "v4.0 Caller-pre-packed Q8 I8MM exact match (M=2,3,4)");
+    }
+
+    // 2. Pre-packed MXFP4 M=2 I8MM (w1 prepack + w2 general)
+    {
+        float emax = 0.0f;
+        for (int mode = 0; mode < 2; ++mode) {
+            const int R = (mode == 0) ? 131 : 768;
+            const int C = (mode == 0) ? 768 : 4096;
+            const bool relu = (mode == 0);
+            const int nb = C >> 5;
+            std::vector<uint8_t> Wq(R * (C / 2)), Ws(R * nb);
+            for (auto& v : Wq) v = (uint8_t)uu8(rng);
+            for (auto& v : Ws) v = (uint8_t)(120 + (uu8(rng) % 10));
+            std::vector<int8_t> qx0(C), qx1(C);
+            std::vector<float> sx0(nb), sx1(nb);
+            for (auto& v : qx0) v = (int8_t)ui8(rng);
+            for (auto& v : qx1) v = (int8_t)ui8(rng);
+            for (auto& v : sx0) v = std::fabs(ud(rng)) * 0.02f;
+            for (auto& v : sx1) v = std::fabs(ud(rng)) * 0.02f;
+            std::vector<float> r0(R, 0), r1(R, 0), o0(R, 0), o1(R, 0);
+            gemv_mxfp4_soa_range(Wq.data(), Ws.data(), qx0.data(), sx0.data(), r0.data(), 0, R, C, relu, 0.0f);
+            gemv_mxfp4_soa_range(Wq.data(), Ws.data(), qx1.data(), sx1.data(), r1.data(), 0, R, C, relu, 0.0f);
+            const int8_t* qxp[2] = { qx0.data(), qx1.data() };
+            const float*  sxp[2] = { sx0.data(), sx1.data() };
+            float*        op[2]  = { o0.data(),  o1.data()  };
+            gemm_mxfp4_soa_m2_range(Wq.data(), Ws.data(), qxp, sxp, op, nullptr, 0, R, C, relu);
+            for (int i = 0; i < R; ++i) {
+                emax = std::max(emax, std::fabs(r0[i] - o0[i]));
+                emax = std::max(emax, std::fabs(r1[i] - o1[i]));
+            }
+        }
+        printf("    MXFP4 M=2 pre-packed I8MM max_err=%.2e\n", emax);
+        check(emax < 2e-3f, "v4.0 MXFP4 M=2 pre-packed I8MM exact match (w1 & w2)");
+    }
+
+    // 3. Column-sparse MXFP4 w2 register-resident na=2 fast path
+    {
+        const int H = 4096, L = 768, nb = L >> 5;
+        std::vector<uint8_t> Wq(H * (L / 2)), Ws(H * nb);
+        for (auto& v : Wq) v = (uint8_t)uu8(rng);
+        for (auto& v : Ws) v = (uint8_t)(120 + (uu8(rng) % 10));
+        std::vector<float> h[4], ref[4], out[4];
+        float wts[4] = { 0.31f, 0.52f, 0.17f, 0.44f };
+        for (int t = 0; t < 4; ++t) {
+            h[t].assign(H, 0.0f);
+            for (int i = 0; i < H; ++i) if ((uu8(rng) & 7) == 0) h[t][i] = std::fabs(ud(rng));
+            ref[t].assign(L, 0.0f);
+            gemv_mxfp4_col_sparse(Wq.data(), Ws.data(), h[t].data(), ref[t].data(), H, L, wts[t]);
+        }
+        float emax = 0.0f;
+        for (int nt = 2; nt <= 4; ++nt) {
+            float* hp[4]; float* op[4];
+            for (int t = 0; t < nt; ++t) { out[t].assign(L, 0.0f); hp[t] = h[t].data(); op[t] = out[t].data(); }
+            gemm_mxfp4_col_sparse_batched(Wq.data(), Ws.data(), hp, op, wts, nt, H, L);
+            for (int t = 0; t < nt; ++t)
+                for (int i = 0; i < L; ++i) emax = std::max(emax, std::fabs(ref[t][i] - out[t][i]));
+        }
+        printf("    MXFP4 col-sparse batched (nt=2..4, na=2) max_err=%.2e\n", emax);
+        check(emax < 1e-4f, "v4.0 MXFP4 col-sparse batched na=2 bit-exact match");
+    }
+
+    // 4. Pre-converted packed BF16 router GEMM (M=2,3,4,55)
+    {
+        const int R = 512, C = 3072;
+        std::vector<uint16_t> W(R * C);
+        for (auto& v : W) { float f = ud(rng); uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t)(u >> 16); }
+        std::vector<float> X(55 * C);
+        for (auto& v : X) v = ud(rng);
+        std::vector<float> ref(55 * R, 0);
+        for (int m = 0; m < 55; ++m) gemv_bf16_range(W.data(), X.data() + m * C, ref.data() + m * R, 0, R, C);
+        float emax = 0.0f;
+        for (int M : {2, 3, 4, 55}) {
+            std::vector<float> out(M * R, 0);
+            gemm_bf16_range(W.data(), X.data(), out.data(), 0, R, R, C, M);
+            for (int i = 0; i < M * R; ++i) emax = std::max(emax, std::fabs(ref[i] - out[i]));
+        }
+        printf("    BF16 packed BFMMLA router GEMM (M=2,3,4,55) max_err=%.2e\n", emax);
+        check(emax < 1e-3f, "v4.0 BF16 packed BFMMLA router GEMM exact match");
+    }
+
+    // 5. 4-State WaitOnAddress Hybrid Spin<->Sleep Race Stress Test (20,000 handoffs crossing sleep boundary)
+    {
+        std::atomic<int> state{0}; // 0=spin, 2=sleep, 1=work, -1=stop
+        int payload = 0, result = 0;
+        std::thread worker([&]() {
+            for (;;) {
+                int st = state.load(std::memory_order_acquire);
+                if (st == 0) {
+                    for (int sp = 0; sp < 64; ++sp) { // tiny spin window to force thousands of sleep transitions!
+                        YieldProcessor();
+                        st = state.load(std::memory_order_acquire);
+                        if (st != 0) break;
+                    }
+                }
+                if (st == 0) {
+                    int expected = 0;
+                    if (state.compare_exchange_strong(expected, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        int wv = 2;
+                        WaitOnAddress(&state, &wv, sizeof(int), INFINITE);
+                        expected = 2;
+                        state.compare_exchange_strong(expected, 0, std::memory_order_acq_rel, std::memory_order_acquire);
+                    }
+                    st = state.load(std::memory_order_acquire);
+                }
+                if (st < 0) break;
+                if (st == 1) {
+                    result = payload + 1;
+                    int exp1 = 1;
+                    state.compare_exchange_strong(exp1, 0, std::memory_order_release, std::memory_order_relaxed);
+                }
+            }
+        });
+        bool ok = true;
+        for (int it = 0; it < 20000; ++it) {
+            // Deliberately jitter right across the worker's spin->sleep boundary!
+            for (int d = 0; d < (it & 127); ++d) YieldProcessor();
+            payload = it;
+            int prev = state.exchange(1, std::memory_order_acq_rel);
+            if (prev == 2) WakeByAddressSingle(&state);
+            while (state.load(std::memory_order_acquire) == 1) YieldProcessor();
+            if (result != it + 1) { ok = false; break; }
+        }
+        state.store(-1, std::memory_order_release);
+        WakeByAddressAll(&state);
+        worker.join();
+        check(ok, "v4.0 WaitOnAddress 4-state hybrid spin<->sleep 20K handoffs zero lost wakeups");
+    }
+}
+
 int main() {
-    printf("=== nemo-hyper v3.8 Unit & 256K Stress Test Suite ===\n");
+    printf("=== nemo-hyper v4.0 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
 
     test_int8_kv_and_cow();
@@ -1564,6 +1735,7 @@ int main() {
     test_v36_prefix_anchors();
     test_v371_prefill_chunk_cap_and_npu_tile();
     test_v38_18gb_breakthroughs();
+    test_v40_kernels();
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

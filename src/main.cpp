@@ -14,7 +14,7 @@ using namespace nch;
 
 static void print_usage() {
     printf(
-        "nemo-hyper v3: Zero-Dependency C++20 ARM64 + Hexagon HTP0 NPU + 1M Context + Vision Engine for NemoChonk-Nano-95B\n"
+        "nemo-hyper v4.0: Zero-Dependency C++20 ARM64 + Hexagon HTP0 NPU + Adreno X2-90 Tri-Engine + 1M Context + Vision Engine\n"
         "Usage:\n"
         "  nemo-hyper.exe -m <model.gguf|model.nch|model.nch2> [options]\n"
         "Options:\n"
@@ -32,7 +32,7 @@ static void print_usage() {
         "  --ram-budget-gb <GB>          RAM budget in GB (0 = auto-fit available RAM)\n"
         "  --npu                         Enable Qualcomm Hexagon HTP0 NPU acceleration\n"
         "  --cpu-only                    Disable Hexagon NPU & Adreno GPU\n"
-        "  --gpu / --no-gpu              Enable/disable opt-in Adreno X2-90 Vulkan backend (default off)\n"
+        "  --gpu / --no-gpu              Enable/disable Adreno X2-90 Vulkan Tri-Engine backend (default on)\n"
         "  --npu-dir <path>              Directory containing ggml-hexagon.dll\n"
         "  --npu-min-m <M>               Min batch size for HTP0 offload (default 1)\n"
         "  --npu-split <pct>             Non-MoE GDP HTP0 split (-1=auto q* calib, 0/25/33)\n"
@@ -239,8 +239,9 @@ int main(int argc, char** argv) {
                 matmul_q8_soa(*eng.pool, bgdp.attn_v.qs, bgdp.attn_v.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_v.data(), 4608, 3072, M);
                 matmul_q8_soa(*eng.pool, bgdp.attn_gate.qs, bgdp.attn_gate.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_gate.data(), 1536, 3072, M);
             });
-            double npu_quad = eng.model.use_npu ? bench([&]() {
-                eng.model.npu.matmul_gdp_quad_f32(bgdp.attn_q.qs, sc.cur.data(), sc.gdp_q.data(), sc.gdp_k.data(), sc.gdp_v.data(), sc.gdp_gate.data(), M);
+            const auto& ngdp = eng.model.npu.has_weight(bgdp.attn_q.qs) ? bgdp : bmoe;
+            double npu_quad = (eng.model.use_npu && eng.model.npu.has_weight(ngdp.attn_q.qs)) ? bench([&]() {
+                eng.model.npu.matmul_gdp_quad_f32(ngdp.attn_q.qs, sc.cur.data(), sc.gdp_q.data(), sc.gdp_k.data(), sc.gdp_v.data(), sc.gdp_gate.data(), M);
             }) : 0.0;
             double npu_mqa = eng.model.use_npu ? bench([&]() {
                 eng.model.npu.matmul_qkv_f32(bmqa.attn_q.qs, sc.cur.data(), sc.mqa_q.data(), sc.mqa_k.data(), sc.mqa_v.data(), M);
