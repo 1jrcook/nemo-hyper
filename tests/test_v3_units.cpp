@@ -2196,7 +2196,7 @@ static void test_nch3_compact_mxfp4() {
 }
 
 int main() {
-    printf("=== nemo-hyper v4.0 Unit & 256K Stress Test Suite ===\n");
+    printf("=== nemo-hyper v4.2 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
 
     test_int8_kv_and_cow();

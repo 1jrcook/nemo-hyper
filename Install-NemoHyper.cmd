@@ -3,7 +3,7 @@ setlocal
 title Nemo-Hyper One-Click Installer (Snapdragon X2 Elite / Windows ARM64)
 echo.
 echo ============================================================================
-echo   nemo-hyper v3.5 - Mistral 5 Nano (95B-A7B) One-Click Installer
+echo   nemo-hyper v4.2 - Mistral 5 Nano (95B-A7B) One-Click Installer
 echo   Built specifically for Windows 11 ARM64 (Snapdragon X2 Elite)
 echo ============================================================================
 echo.

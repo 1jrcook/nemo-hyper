@@ -20,7 +20,7 @@ param(
     [switch]$NoLaunch,
     [switch]$Force,
     [switch]$DryRun,
-    [string]$ReleaseTag = "v3.5.0"
+    [string]$ReleaseTag = "v4.2.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -206,7 +206,7 @@ if ($cpuName -match "X2\s*Elite") {
 }
 
 if ($ramGB -gt 0 -and $ramGB -lt 30) {
-    Write-Warn "Detected $ramGB GB RAM. 48 GB is recommended for 25-31 tok/s hot-expert caching; <32 GB will stream more experts from NVMe."
+    Write-Warn "Detected $ramGB GB RAM. 48 GB is recommended for 30-36 tok/s hot-expert caching; <32 GB will stream more experts from NVMe."
 }
 
 # Check VC++ ARM64 runtime for ggml-hexagon.dll
@@ -230,7 +230,7 @@ if ([string]::IsNullOrWhiteSpace($Variant)) {
     Write-Host "  Which Mistral 5 Nano (95B-A7B) variant(s) do you want?" -ForegroundColor White
     Write-Host "    [1] Stock        — Official mistralai/NemoChonk-Nano-95B-A7B-Preview" -ForegroundColor Gray
     Write-Host "    [2] Abliterated  — OpenUncensored 1 MB load-time sidecar (0 extra RAM, 0% slowdown)" -ForegroundColor Gray
-    Write-Host "    [3] Both         — Share one 55 GB model + 1 MB sidecar, separate launchers (Recommended)" -ForegroundColor Cyan
+    Write-Host "    [3] Both         — Share one 52 GB .nch3 model + 1 MB sidecar, separate launchers (Recommended)" -ForegroundColor Cyan
     Write-Host ""
     $pick = Read-Host "  Select [1/2/3] (default 3)"
     switch ($pick.Trim()) {
@@ -272,17 +272,20 @@ if (-not $NoShortcuts -and -not $DryRun) {
 $driveRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($InstallDir))
 $modelsDir = Join-Path $InstallDir "models"
 $nch2Path  = Join-Path $modelsDir "NemoChonk-Nano-95B.nch2"
+$nch3Path  = Join-Path $modelsDir "NemoChonk-Nano-95B.nch3"
 $nchvPath  = Join-Path $modelsDir "NemoChonk-Nano-95B.nchv"
-$alreadyPacked = (Test-Path $nch2Path) -and ((Get-Item $nch2Path).Length -gt 50GB)
+$hasNch3   = (Test-Path $nch3Path) -and ((Get-Item $nch3Path).Length -gt 48GB)
+$hasNch2   = (Test-Path $nch2Path) -and ((Get-Item $nch2Path).Length -gt 50GB)
+$alreadyPacked = $hasNch3 -or $hasNch2
 
 try {
     $drv = Get-PSDrive -Name $driveRoot.Substring(0, 1) -ErrorAction SilentlyContinue
     if ($drv) {
         $freeGB = [math]::Round($drv.Free / 1GB, 1)
-        $needGB = if ($alreadyPacked) { 5 } else { 125 }
-        Write-Info "Target drive ($driveRoot): $freeGB GB free (needs ~$needGB GB peak during first-time pack, ~59 GB final)"
+        $needGB = if ($hasNch3) { 5 } elseif ($hasNch2) { 54 } else { 125 }
+        Write-Info "Target drive ($driveRoot): $freeGB GB free (needs ~$needGB GB peak during first-time pack, ~55.4 GB final with Vision)"
         if (-not $alreadyPacked -and $freeGB -lt 122 -and -not $Force -and -not $DryRun) {
-            Write-Warn "Less than 122 GB free on $driveRoot! First-time download (63.3 GB) + pack (58.5 GB) needs ~125 GB temporary space."
+            Write-Warn "Less than 122 GB free on $driveRoot! First-time download (63.3 GB) + pack needs ~125 GB temporary space."
             if (-not (Ask-YesNo "    Continue anyway?" $false)) { return }
         }
     }
@@ -337,7 +340,8 @@ $rawDir = Join-Path $InstallDir "raw_hf"
 $needVisionPack = $wantVision -and (-not (Test-Path $nchvPath) -or ((Get-Item $nchvPath).Length -lt 3GB))
 
 if ($alreadyPacked -and -not $needVisionPack) {
-    Write-Host "    [OK] Existing packed model found ($nch2Path) — skipping 63.3 GB download!" -ForegroundColor Green
+    $foundPath = if ($hasNch3) { $nch3Path } else { $nch2Path }
+    Write-Host "    [OK] Existing packed model found ($foundPath) — skipping 63.3 GB download!" -ForegroundColor Green
 } else {
     Write-Info "Source: mistralai/NemoChonk-Nano-95B-A7B-Preview (~63.3 GB, resumable via curl)"
     foreach ($f in $HfRequiredFiles) {
@@ -370,12 +374,13 @@ if ($wantAblit) {
 }
 
 # ============================================================================
-# 5. Pack Lossless NCH2 (Column-Major ReLU^2 MXFP4) & Optional Pixtral Vision
+# 5. Pack Lossless NCH3 (Compact Dead-Unit Pruned + grp4 Palette MXFP4) & Optional Vision
 # ============================================================================
-Write-Step "5/6 Packing model for Snapdragon X2 Elite (NCH2 + optional NCHV)"
+Write-Step "5/6 Packing model for Snapdragon X2 Elite (Lossless NCH3 + optional NCHV)"
 
 $packExe = Join-Path $InstallDir "nemo-pack.exe"
 $outPrefix = Join-Path $modelsDir "NemoChonk-Nano-95B"
+$freshNch2 = $false
 
 if (-not $alreadyPacked) {
     Write-Info "Running nemo-pack.exe --v2 (native MXFP4 lossless repack, ~2-4 min on NVMe) ..."
@@ -384,9 +389,11 @@ if (-not $alreadyPacked) {
     } else {
         & $packExe --v2 $rawDir $outPrefix
         if ($LASTEXITCODE -ne 0) { throw "nemo-pack --v2 failed with exit code $LASTEXITCODE" }
+        $freshNch2 = $true
+        $hasNch2 = $true
     }
 } else {
-    Write-Info "NCH2 model already packed — skipping."
+    Write-Info "Existing packed model found — skipping --v2 repack."
 }
 
 if ($needVisionPack) {
@@ -408,6 +415,22 @@ if ($deleteRawAfter -and (Test-Path $rawDir)) {
     }
 }
 
+if (-not $hasNch3 -and $hasNch2) {
+    Write-Info "Upgrading to lossless compact NCH3 (55.11 GB -> 52.05 GB, 100% bit-exact, ~40 s on NVMe) ..."
+    if ($DryRun) {
+        Write-Info "[DryRun] Would run: `"$packExe`" --upgrade-v3 `"$nch2Path`" `"$nch3Path`""
+    } else {
+        & $packExe --upgrade-v3 $nch2Path $nch3Path
+        if ($LASTEXITCODE -ne 0) { throw "nemo-pack --upgrade-v3 failed with exit code $LASTEXITCODE" }
+        if ($freshNch2) {
+            Write-Info "Removing intermediate .nch2 after 100% bit-exact .nch3 verification ..."
+            Remove-Item $nch2Path -Force -ErrorAction SilentlyContinue
+        }
+    }
+} elseif ($hasNch3) {
+    Write-Info "NCH3 compact model already packed — skipping."
+}
+
 # ============================================================================
 # 6. Create One-Click Launchers & Desktop Shortcuts
 # ============================================================================
@@ -423,19 +446,19 @@ $triCmd   = Join-Path $InstallDir "Start-NemoHyper-TriHybrid.cmd"
 
 if ($wantStock) {
     Write-LauncherCmd -CmdPath $stockCmd -Title "nemo-hyper - Mistral 5 Nano (Stock)" -Alias "mistral-5-nano" `
-        -ModelArg $modelArg -Threads $optThreads -CtxSize $optCtx -UseVision $wantVision -UseAblit $false -UseGpu $false
+        -ModelArg $modelArg -Threads $optThreads -CtxSize $optCtx -UseVision $wantVision -UseAblit $false -UseGpu $true
     Write-Info "Created: $stockCmd"
     if ($makeShortcuts -and -not $DryRun) {
-        Create-DesktopShortcut "Mistral 5 Nano (Stock)" $stockCmd $InstallDir "Launch Mistral 5 Nano 95B-A7B (Stock) on Snapdragon NPU+CPU"
+        Create-DesktopShortcut "Mistral 5 Nano (Stock)" $stockCmd $InstallDir "Launch Mistral 5 Nano 95B-A7B (Stock) on Snapdragon NPU+GPU+CPU"
     }
 }
 
 if ($wantAblit) {
     Write-LauncherCmd -CmdPath $ablitCmd -Title "nemo-hyper - Mistral 5 Nano (Uncensored / OpenUncensored)" -Alias "mistral-5-nano-uncensored" `
-        -ModelArg $modelArg -Threads $optThreads -CtxSize $optCtx -UseVision $wantVision -UseAblit $true -UseGpu $false
+        -ModelArg $modelArg -Threads $optThreads -CtxSize $optCtx -UseVision $wantVision -UseAblit $true -UseGpu $true
     Write-Info "Created: $ablitCmd"
     if ($makeShortcuts -and -not $DryRun) {
-        Create-DesktopShortcut "Mistral 5 Nano (Uncensored)" $ablitCmd $InstallDir "Launch Mistral 5 Nano 95B-A7B (OpenUncensored 1 MB sidecar) on Snapdragon NPU+CPU"
+        Create-DesktopShortcut "Mistral 5 Nano (Uncensored)" $ablitCmd $InstallDir "Launch Mistral 5 Nano 95B-A7B (OpenUncensored 1 MB sidecar) on Snapdragon NPU+GPU+CPU"
     }
 }
 

@@ -14,7 +14,7 @@ using namespace nch;
 
 static void print_usage() {
     printf(
-        "nemo-hyper v4.0: Zero-Dependency C++20 ARM64 + Hexagon HTP0 NPU + Adreno X2-90 Tri-Engine + 1M Context + Vision Engine\n"
+        "nemo-hyper v4.2: Zero-Dependency C++20 ARM64 + Hexagon HTP0 NPU + Adreno X2-90 Tri-Engine + NCH3 Compact + 1M Context + Vision Engine\n"
         "Usage:\n"
         "  nemo-hyper.exe -m <model.gguf|model.nch|model.nch2|model.nch3> [options]\n"
         "Options:\n"

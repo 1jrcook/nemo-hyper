@@ -1062,7 +1062,7 @@ public:
         }
 
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("[nemo-hyper] Loaded NemoChonk-Nano-95B v4.0 (%s) in %.2f s | npu=%s (q*=%d%%/%d%%) | gpu=%s (lm=%d%%/%d%%) | experts=%u/%u (virt=%u)\n",
+        printf("[nemo-hyper] Loaded NemoChonk-Nano-95B v4.2 (%s) in %.2f s | npu=%s (q*=%d%%/%d%%) | gpu=%s (lm=%d%%/%d%%) | experts=%u/%u (virt=%u)\n",
                is_v3_compact ? "NCH3-compact" : (is_v2_col_w2 ? "NCH2-sparse-w2" : "NCH1"),
                load_s, use_npu ? "HTP0" : "off", q_star_m1, q_star_m4,
                use_gpu ? "Adreno" : "off", gpu.lm_pct_m1, gpu.lm_pct_m4,

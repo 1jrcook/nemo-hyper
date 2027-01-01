@@ -6,6 +6,7 @@ models/
 *.pdb
 *.nch
 *.nch2
+*.nch3
 *.nchv
 *.nchctx
 *.safetensors
