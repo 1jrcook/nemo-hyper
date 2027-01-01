@@ -154,6 +154,11 @@ public:
         for (int k = 0; k < K_max; ++k) {
             int pos = base_pos + k;
             if (pos >= max_ctx) break;
+            // Exact upper-bound pre-gate for k >= 1: if even p_k = 0.99 cannot pass gate_fn(k),
+            // stop BEFORE running step_one (saves ~100 wasted MTP layer + SSD + lm_head calls!).
+            if (k > 0 && gate_fn && !gate_fn(k, 0.99f, cum_p, e_prev)) {
+                break;
+            }
             SampleDist dist{};
             float p_k = 1.0f;
             int32_t pred = step_one(pool, model, sc, h_prev_copy_.data(), cur_tok, pos, h_next_.data(),

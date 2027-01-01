@@ -288,9 +288,13 @@ public:
     //   where T_0..T_3 are REAL measured EWMA step latencies!
     bool accept_draft_confidence(int d, float p_k, double cum_p_before, double e_prev) const {
         if (d < 0 || d >= 3) return false;
-        const double t0 = std::max(10.0, step_ms[0]);
-        const double t_prev = (step_obs[d] >= 2) ? step_ms[d] : (t0 * (1.0 + 0.34 * d));
-        const double t_cur  = (step_obs[d + 1] >= 2) ? step_ms[d + 1] : (t0 * (1.0 + 0.34 * (d + 1)));
+        const bool extreme_ssd = (ssd_wait_ewma_ >= 26.0); // 16-20 GB heavy SSD-bound vs 24 GB light SSD
+        const double slope = extreme_ssd ? 0.34 : 0.22;
+        const double t0 = std::max(10.0, (step_obs[0] >= 2)
+            ? step_ms[0]
+            : ((step_obs[1] >= 2) ? (step_ms[1] / (1.0 + (extreme_ssd ? 0.34 : 0.14))) : step_ms[0]));
+        const double t_prev = (step_obs[d] >= 2) ? step_ms[d] : (t0 * (1.0 + slope * d));
+        const double t_cur  = (step_obs[d + 1] >= 2) ? step_ms[d + 1] : (t0 * (1.0 + slope * (d + 1)));
         // Compare against BOTH immediate previous depth AND best observed lower depth (e.g. K=1!)
         // so a noisy high T_2 never tricks d=2 into accepting an even slower K=3!
         double best_prev_rate = e_prev / std::max(10.0, t_prev);
@@ -301,10 +305,10 @@ public:
         const double p_eff = std::clamp((double)p_k * conf_cal_, 0.02, 0.99);
         const double cum_after = cum_p_before * p_eff;
         const double req_from_best = best_prev_rate * t_cur - e_prev;
-        const double cost_ratio = std::clamp((t_cur - t_prev) / std::max(10.0, t_prev), 0.10, 0.95);
+        const double cost_ratio = std::clamp((t_cur - t_prev) / std::max(10.0, t_prev), 0.05, 0.95);
         const double req = std::max(e_prev * cost_ratio, req_from_best);
-        const double min_floor = (d == 0) ? 0.22 : ((d == 1) ? 0.34 : 0.45);
-        const double max_ceil  = (d == 0) ? 0.65 : 1.01;
+        const double min_floor = (d == 0) ? (extreme_ssd ? 0.22 : 0.10) : ((d == 1) ? 0.34 : 0.42);
+        const double max_ceil  = (d == 0) ? (extreme_ssd ? 0.65 : 0.32) : 1.01;
         const double thresh = std::clamp(req, min_floor, max_ceil);
         return cum_after >= thresh;
     }
@@ -404,7 +408,7 @@ public:
         }
         const double ssd_w = steady_state ? 0.85 : 0.20;
         ssd_wait_ewma_ = (ssd_wait_ewma_ <= 0.0) ? ssd_wait_ms : (ssd_wait_ewma_ * 0.75 + ssd_wait_ms * 0.25);
-        steady_high_ssd_ = steady_state && (ssd_wait_ewma_ > 15.0);
+        steady_high_ssd_ = steady_state && (ssd_wait_ewma_ > 8.0);
         double eff_ms = (ssd_wait_ms > 0.0 && elapsed_ms > ssd_wait_ms)
             ? std::max(5.0, (elapsed_ms - ssd_wait_ms) + ssd_w * ssd_wait_ms)
             : elapsed_ms;
