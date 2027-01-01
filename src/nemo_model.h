@@ -611,7 +611,7 @@ public:
             }
         }
 
-        const bool tight_npu_ram = (ram_budget_gb > 0.0 && ram_budget_gb <= 22.0 && npu_min_m <= 1);
+        const bool tight_npu_ram = (ram_budget_gb > 0.0 && ram_budget_gb <= 28.0 && npu_min_m <= 1);
         if (enable_npu && npu.init(npu_dir, npu_min_m)) {
             auto qmat_q8 = [&](const Q8Mat& m) {
                 if (m.qs) npu.queue_q8_soa(m.qs, m.d, m.rows, m.cols);
