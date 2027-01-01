@@ -1895,6 +1895,306 @@ static void test_exp3_rht128_and_q4_soa(ThreadPool& pool) {
     check(cos_q4_q8 > 0.994, "Exp3 RHT-128 Q4_SOA vs Q8_SOA output cosine > 0.994");
 }
 
+// ----------------------------------------------------------------------------
+// 19. NCH3 Lossless Compact MXFP4: Dead-Unit Pruning, grp4 Scale Palette (w=0..8),
+//     Bit-Exact Kernel Parity (nt=1,2,3,4,40 + H-Slicing), & Variable-Size ExpertStore DMA
+// ----------------------------------------------------------------------------
+static void test_nch3_compact_mxfp4() {
+    printf("\n[19] NCH3 Lossless Compact MXFP4 (Dead-Unit Prune + grp4 Scale Palette + Variable DMA)\n");
+    std::mt19937 rng(3303);
+    std::uniform_int_distribution<int> uu8(0, 255);
+    std::uniform_int_distribution<int> ui8(-120, 120);
+    std::uniform_real_distribution<float> ud(0.005f, 0.03f);
+
+    const ExpertBlobLayout lay = compute_expert_layout(768, 4096);
+    std::vector<uint8_t> nch2((size_t)lay.total_bytes, 0);
+    uint8_t* w1_qs = nch2.data() + lay.w1_qs_off;
+    uint8_t* w1_sc = nch2.data() + lay.w1_sc_off;
+    uint8_t* w2_qs = nch2.data() + lay.w2_qs_off;
+    uint8_t* w2_sc = nch2.data() + lay.w2_sc_off;
+
+    // Build synthetic expert with ~20% dead hidden units (including -0 = 0x88 nibbles) and odd n_live = 3277!
+    int expected_live = 0;
+    std::vector<int> live_rows;
+    for (int j = 0; j < 4096; ++j) {
+        bool dead = (j >= 3900) || ((j % 5 == 0) && j < 3100);
+        if (dead) {
+            if (j & 1) {
+                // Dead in w2 only (signed -0 nibbles 0x88), live in w1
+                std::memset(w2_qs + (size_t)j * 384, 0x88, 384);
+                for (int k = 0; k < 384; ++k) w1_qs[(size_t)j * 384 + k] = (uint8_t)uu8(rng);
+            } else {
+                // Dead in w1 only (0x08 / 0x80 nibbles), live in w2
+                std::memset(w1_qs + (size_t)j * 384, 0x80, 384);
+                for (int k = 0; k < 384; ++k) w2_qs[(size_t)j * 384 + k] = (uint8_t)uu8(rng);
+            }
+            std::memset(w1_sc + (size_t)j * 24, 125, 24);
+            std::memset(w2_sc + (size_t)j * 24, 125, 24);
+            continue;
+        }
+        // Guarantee non-zero nibbles in both w1 and w2
+        for (int k = 0; k < 384; ++k) {
+            w1_qs[(size_t)j * 384 + k] = (uint8_t)uu8(rng);
+            w2_qs[(size_t)j * 384 + k] = (uint8_t)uu8(rng);
+        }
+        w1_qs[(size_t)j * 384] |= 0x01;
+        w2_qs[(size_t)j * 384] |= 0x01;
+        live_rows.push_back(j);
+        ++expected_live;
+    }
+    // Exercise ALL 6 palette widths (w=0,1,2,3,4,8) across live 4-row groups!
+    const int distinct_targets[6] = { 1, 2, 4, 7, 14, 22 };
+    for (int i = 0; i < expected_live; ++i) {
+        int j = live_rows[i];
+        int g = i >> 2;
+        int d_cnt = distinct_targets[g % 6];
+        for (int b = 0; b < 24; ++b) {
+            w1_sc[(size_t)j * 24 + b] = (uint8_t)(116 + ((b + (i & 3) * 7) % d_cnt));
+            w2_sc[(size_t)j * 24 + b] = (uint8_t)(114 + ((b * 3 + (i & 3) * 5) % d_cnt));
+        }
+    }
+
+    std::vector<uint8_t> nch3(3400000, 0xCC);
+    Nch3EncodeStats est{};
+    uint32_t dbytes = nch3_encode_from_nch2(nch2.data(), lay, nch3.data(), &est);
+    const auto* bh = (const Nch3BlobHeader*)nch3.data();
+    const bool all_widths_seen =
+        est.w1_hist[0] > 0 && est.w1_hist[1] > 0 && est.w1_hist[2] > 0 &&
+        est.w1_hist[3] > 0 && est.w1_hist[4] > 0 && est.w1_hist[8] > 0;
+    printf("    Encoded NCH3: n_live=%u (expected %d) n_pad=%u disk=%u B (%.1f%% of NCH2) w_hist=[%d,%d,%d,%d,%d,%d]\n",
+           bh->n_live, expected_live, bh->n_pad, dbytes, 100.0 * dbytes / lay.total_bytes,
+           est.w1_hist[0], est.w1_hist[1], est.w1_hist[2], est.w1_hist[3], est.w1_hist[4], est.w1_hist[8]);
+    check(dbytes > 0 && (dbytes & 4095u) == 0 && bh->magic == NCH3_BLOB_MAGIC &&
+          bh->n_live == expected_live && bh->n_pad == ((expected_live + 3) & ~3) && all_widths_seen,
+          "NCH3 encoder: dead-unit prune, 4KB alignment, and all 6 scale widths (w=0,1,2,3,4,8)");
+
+    // 1. Exact scale decode check (both all4 and single-row)
+    const uint8_t*  n3_w1_qs  = nch3.data() + bh->w1_qs_off;
+    const uint32_t* n3_w1_tab = (const uint32_t*)(nch3.data() + bh->w1_sc_tab_off);
+    const uint8_t*  n3_w1_dat = nch3.data() + bh->w1_sc_dat_off;
+    const uint8_t*  n3_w2_qs  = nch3.data() + bh->w2_qs_off;
+    const uint32_t* n3_w2_tab = (const uint32_t*)(nch3.data() + bh->w2_sc_tab_off);
+    const uint8_t*  n3_w2_dat = nch3.data() + bh->w2_sc_dat_off;
+    bool sc_exact = true;
+    alignas(16) uint8_t d1[4][24], d2[4][24], r2[24];
+    for (int g = 0; g < (int)(bh->n_pad >> 2); ++g) {
+        nch3_decode_g4_all4(n3_w1_dat + n3_w1_tab[g], d1);
+        nch3_decode_g4_all4(n3_w2_dat + n3_w2_tab[g], d2);
+        for (int lr = 0; lr < 4; ++lr) {
+            int row = g * 4 + lr;
+            if (row >= expected_live) break;
+            int orig = live_rows[row];
+            nch3_decode_g4_row(n3_w2_dat + n3_w2_tab[g], lr, r2);
+            if (std::memcmp(d1[lr], w1_sc + (size_t)orig * 24, 24) != 0 ||
+                std::memcmp(d2[lr], w2_sc + (size_t)orig * 24, 24) != 0 ||
+                std::memcmp(r2,     w2_sc + (size_t)orig * 24, 24) != 0) {
+                sc_exact = false;
+            }
+        }
+    }
+    check(sc_exact, "NCH3 NEON grp4 decoders (all4 + single-row) match NCH2 scales 100% byte-exact");
+
+    // 2. End-to-end w1 -> clamped ReLU^2 -> col-sparse w2 bit-exact parity across nt = 1, 2, 3, 4, 40!
+    constexpr int MAX_NT = 40;
+    std::vector<int8_t> qx_buf((size_t)MAX_NT * 768);
+    std::vector<float>  sx_buf((size_t)MAX_NT * 24);
+    std::vector<float>  rw_buf(MAX_NT);
+    for (auto& v : qx_buf) v = (int8_t)ui8(rng);
+    for (auto& v : sx_buf) v = ud(rng);
+    for (int t = 0; t < MAX_NT; ++t) rw_buf[t] = 0.15f + 0.03f * (float)(t % 11);
+
+    float max_full_err = 0.0f;
+    for (int nt : {1, 2, 3, 4, 40}) {
+        std::vector<float> h_ref((size_t)nt * 4096, 0.0f), h_got((size_t)nt * bh->n_pad, 0.0f);
+        std::vector<float> y_ref((size_t)nt * 768, 0.0f),  y_got((size_t)nt * 768, 0.0f);
+        std::vector<const int8_t*> qxp(nt);
+        std::vector<const float*>  sxp(nt);
+        std::vector<float*>        hrp(nt), hgp(nt), yrp(nt), ygp(nt);
+        for (int t = 0; t < nt; ++t) {
+            qxp[t] = qx_buf.data() + (size_t)t * 768;
+            sxp[t] = sx_buf.data() + (size_t)t * 24;
+            hrp[t] = h_ref.data()  + (size_t)t * 4096;
+            hgp[t] = h_got.data()  + (size_t)t * bh->n_pad;
+            yrp[t] = y_ref.data()  + (size_t)t * 768;
+            ygp[t] = y_got.data()  + (size_t)t * 768;
+        }
+        gemm_mxfp4_soa_batched_range(w1_qs, w1_sc, qxp.data(), sxp.data(), hrp.data(), nullptr, nt, 0, 4096, 768, true);
+        gemm_mxfp4_col_sparse_batched(w2_qs, w2_sc, hrp.data(), yrp.data(), rw_buf.data(), nt, 4096, 768);
+
+        nch3_gemm_w1_batched_range(n3_w1_qs, n3_w1_tab, n3_w1_dat, qxp.data(), sxp.data(), hgp.data(), nt, 0, (int)bh->n_pad);
+        nch3_gemm_w2_col_sparse_batched(n3_w2_qs, n3_w2_tab, n3_w2_dat, hgp.data(), ygp.data(), rw_buf.data(), nt, (int)bh->n_pad);
+
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            max_full_err = std::max(max_full_err, std::fabs(y_ref[i] - y_got[i]));
+        }
+    }
+
+    // Also test SliceCtx H-slicing (4, 8, 16 slices) on odd n_pad for nt = 1 and nt = 4!
+    float max_slice_err = 0.0f;
+    for (int n_sl : {4, 8, 16}) {
+        const int n_pad = (int)bh->n_pad;
+        const int sh_e  = (((n_pad + n_sl - 1) / n_sl) + 3) & ~3;
+        for (int nt : {1, 4}) {
+            std::vector<float> h_ref((size_t)nt * 4096, 0.0f), y_ref((size_t)nt * 768, 0.0f), y_sl((size_t)nt * 768, 0.0f);
+            const int8_t* qxp[4]; const float* sxp[4]; float* hrp[4]; float* yrp[4];
+            for (int t = 0; t < nt; ++t) {
+                qxp[t] = qx_buf.data() + (size_t)t * 768;
+                sxp[t] = sx_buf.data() + (size_t)t * 24;
+                hrp[t] = h_ref.data()  + (size_t)t * 4096;
+                yrp[t] = y_ref.data()  + (size_t)t * 768;
+            }
+            gemm_mxfp4_soa_batched_range(w1_qs, w1_sc, qxp, sxp, hrp, nullptr, nt, 0, 4096, 768, true);
+            gemm_mxfp4_col_sparse_batched(w2_qs, w2_sc, hrp, yrp, rw_buf.data(), nt, 4096, 768);
+
+            alignas(64) float mh[4 * 1024];
+            for (int sl = 0; sl < n_sl; ++sl) {
+                int h0 = sl * sh_e;
+                int h1 = std::min(h0 + sh_e, n_pad);
+                if (h0 >= h1) continue;
+                int cur_h = h1 - h0;
+                float* hp[4]; float* ap[4];
+                for (int t = 0; t < nt; ++t) { hp[t] = mh + (size_t)t * cur_h; ap[t] = y_sl.data() + (size_t)t * 768; }
+                nch3_gemm_w1_batched_range(n3_w1_qs + (size_t)h0 * 384, n3_w1_tab + (h0 >> 2), n3_w1_dat,
+                                           qxp, sxp, hp, nt, 0, cur_h);
+                nch3_gemm_w2_col_sparse_batched(n3_w2_qs + (size_t)h0 * 384, n3_w2_tab + (h0 >> 2), n3_w2_dat,
+                                                hp, ap, rw_buf.data(), nt, cur_h);
+            }
+            for (size_t i = 0; i < y_ref.size(); ++i) {
+                max_slice_err = std::max(max_slice_err, std::fabs(y_ref[i] - y_sl[i]));
+            }
+        }
+    }
+    printf("    NCH3 vs NCH2 full (nt=1,2,3,4,40) max_err=%.2e | H-sliced (4/8/16 slices) max_err=%.2e\n",
+           max_full_err, max_slice_err);
+    check(max_full_err == 0.0f && max_slice_err == 0.0f,
+          "NCH3 w1+ReLU^2+col-sparse-w2 is 0.00e+00 bit-exact vs NCH2 across nt=1,2,3,4,40 & H-slices");
+
+    // 3. Synthetic NCH3 file + ExpertStore variable-offset/variable-size IORING, MacroWave, & RAM Preload!
+    char tb19[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tb19);
+    std::string nch3_tmp = std::string(tb19) + "nemo_hyper_test_v3_compact.nch3";
+    const uint32_t NL = 2, NE = 32, TOT = NL * NE;
+    const uint32_t MAX_DB = 36864; // 9 x 4KB pages
+    NchHeader hdr{};
+    hdr.magic             = NCH_MAGIC;
+    hdr.version           = NCH_VERSION_V3;
+    hdr.cfg.n_moe_layers  = NL;
+    hdr.cfg.n_experts     = NE;
+    hdr.cfg.vocab_size    = 16;
+    hdr.tier0_size        = 4096;
+    hdr.tier2_offset      = 4096;
+    hdr.tier2_size        = 4096;
+    hdr.tier2_row_bytes   = 64;
+    hdr.exp_index_offset  = 8192;
+    hdr.exp_index_size    = align_up((uint64_t)TOT * sizeof(Nch3ExpertEntry), NCH_PAGE);
+    hdr.tier1_offset      = hdr.exp_index_offset + hdr.exp_index_size;
+    hdr.expert_blob_bytes = MAX_DB;
+
+    std::vector<Nch3ExpertEntry> idx(TOT);
+    std::vector<uint8_t> tier1_data;
+    uint64_t cur_off = 0;
+    const uint32_t sz_choices[4] = { 12288, 20480, 28672, 36864 };
+    for (uint32_t g = 0; g < TOT; ++g) {
+        uint32_t db = sz_choices[g & 3];
+        idx[g] = { cur_off, db, (uint16_t)(3000 + g * 10), (uint16_t)((3000 + g * 10 + 3) & ~3) };
+        size_t pos = tier1_data.size();
+        tier1_data.resize(pos + db, (uint8_t)(0x40 + (g & 0x3F)));
+        Nch3BlobHeader bh_g{};
+        bh_g.magic       = NCH3_BLOB_MAGIC;
+        bh_g.n_live      = idx[g].n_live;
+        bh_g.n_pad       = idx[g].n_pad;
+        bh_g.total_bytes = db;
+        std::memcpy(tier1_data.data() + pos, &bh_g, sizeof(bh_g));
+        // Stamp unique end-of-blob signature at final 4 bytes of this variable-size blob!
+        uint32_t tail_sig = 0xBEEF0000u | g;
+        std::memcpy(tier1_data.data() + pos + db - 4, &tail_sig, 4);
+        cur_off += db;
+    }
+    hdr.tier1_size = cur_off;
+
+    {
+        std::ofstream f(nch3_tmp, std::ios::binary);
+        f.write((const char*)&hdr, sizeof(hdr));
+        std::vector<uint8_t> z4k(4096, 0);
+        f.write((const char*)z4k.data(), 4096); // tier2 placeholder
+        std::vector<uint8_t> idx_pad((size_t)hdr.exp_index_size, 0);
+        std::memcpy(idx_pad.data(), idx.data(), (size_t)TOT * sizeof(Nch3ExpertEntry));
+        f.write((const char*)idx_pad.data(), (std::streamsize)idx_pad.size());
+        f.write((const char*)tier1_data.data(), (std::streamsize)tier1_data.size());
+    }
+
+    // Test 3a: Disk-mode variable-size IORING fetch_experts + MacroWave
+    {
+        ExpertStore es;
+        check(es.init(nch3_tmp, hdr, 0.0, "disk", false), "NCH3 ExpertStore init (disk mode, variable index loaded)");
+        int32_t eids[16];
+        for (int i = 0; i < 16; ++i) eids[i] = i * 2; // mix of 12KB, 20KB, 28KB, 36KB
+        ExpertStore::PrefetchBatch pb{};
+        es.fetch_experts(1, eids, 16, pb, true, 0);
+        bool pf_ok = true;
+        uint64_t expected_bytes = 0;
+        for (int i = 0; i < 16; ++i) {
+            uint32_t g = NE + (uint32_t)eids[i];
+            const auto* bh_p = (const Nch3BlobHeader*)pb.ptrs[i];
+            uint32_t tail_sig = 0;
+            std::memcpy(&tail_sig, pb.ptrs[i] + idx[g].disk_bytes - 4, 4);
+            if (!bh_p || bh_p->magic != NCH3_BLOB_MAGIC || bh_p->n_live != idx[g].n_live ||
+                tail_sig != (0xBEEF0000u | g)) {
+                pf_ok = false;
+            }
+            expected_bytes += idx[g].disk_bytes;
+        }
+        es.unpin_batch(pb);
+        check(pf_ok && es.stats().ssd_bytes_read == expected_bytes,
+              "NCH3 ExpertStore IORING fetch_experts reads exact variable offsets & byte counts");
+
+        // MacroWave on layer 0 (all 32 variable-size experts)
+        int32_t all_e[32]; for (int i = 0; i < 32; ++i) all_e[i] = i;
+        ExpertStore::MacroWave mw{};
+        es.begin_macro_wave(0, all_e, 32, mw, 0, false);
+        es.finish_macro_wave(mw);
+        bool mw_ok = true;
+        for (int i = 0; i < 32; ++i) {
+            uint32_t g = (uint32_t)i;
+            const auto* bh_p = (const Nch3BlobHeader*)mw.ptrs[i];
+            uint32_t tail_sig = 0;
+            std::memcpy(&tail_sig, mw.ptrs[i] + idx[g].disk_bytes - 4, 4);
+            if (!bh_p || bh_p->magic != NCH3_BLOB_MAGIC || bh_p->n_live != idx[g].n_live ||
+                tail_sig != (0xBEEF0000u | g)) {
+                mw_ok = false;
+            }
+        }
+        es.release_macro_wave(mw);
+        check(mw_ok, "NCH3 ExpertStore MacroWave streams all 32 variable-size experts accurately");
+    }
+
+    // Test 3b: Full-RAM preload_all_experts with variable offsets into fixed-stride slots
+    {
+        ExpertStore es;
+        check(es.init(nch3_tmp, hdr, 0.0, "ram", false) && es.full_in_ram(),
+              "NCH3 ExpertStore init (full-RAM mode preload_all_experts)");
+        bool ram_ok = true;
+        for (uint32_t l = 0; l < NL; ++l) {
+            int32_t eids[32]; for (int i = 0; i < 32; ++i) eids[i] = i;
+            ExpertStore::PrefetchBatch pb{};
+            es.fetch_experts(l, eids, 32, pb, true, 0);
+            for (int i = 0; i < 32; ++i) {
+                uint32_t g = l * NE + (uint32_t)i;
+                const auto* bh_p = (const Nch3BlobHeader*)pb.ptrs[i];
+                uint32_t tail_sig = 0;
+                std::memcpy(&tail_sig, pb.ptrs[i] + idx[g].disk_bytes - 4, 4);
+                if (!bh_p || bh_p->magic != NCH3_BLOB_MAGIC || bh_p->n_live != idx[g].n_live ||
+                    tail_sig != (0xBEEF0000u | g)) {
+                    ram_ok = false;
+                }
+            }
+            es.unpin_batch(pb);
+        }
+        check(ram_ok && es.stats().ssd_bytes_read == 0,
+              "NCH3 full-RAM preload unpacks all variable-size blobs cleanly into fixed-stride slots (0 SSD misses)");
+    }
+    DeleteFileA(nch3_tmp.c_str());
+}
+
 int main() {
     printf("=== nemo-hyper v4.0 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
@@ -1918,6 +2218,7 @@ int main() {
     test_v40_kernels();
     test_exp2_split_lm_head(pool);
     test_exp3_rht128_and_q4_soa(pool);
+    test_nch3_compact_mxfp4();
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

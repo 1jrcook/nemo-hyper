@@ -103,6 +103,7 @@ public:
         if (emb_ram_) { VirtualFree(emb_ram_, 0, MEM_RELEASE); emb_ram_ = nullptr; }
         if (emb_l1_mem_) { VirtualFree(emb_l1_mem_, 0, MEM_RELEASE); emb_l1_mem_ = nullptr; }
         emb_l1_tag_.clear();
+        exp_index_.clear();
         if (emb_scratch_) { VirtualFree(emb_scratch_, 0, MEM_RELEASE); emb_scratch_ = nullptr; }
         if (hDirect_ != INVALID_HANDLE_VALUE) { CloseHandle(hDirect_); hDirect_ = INVALID_HANDLE_VALUE; }
     }
@@ -118,6 +119,43 @@ public:
         n_experts_     = hdr.cfg.n_experts;
         total_experts_ = n_moe_layers_ * n_experts_;
         blob_bytes_    = hdr.expert_blob_bytes;
+
+        if (hdr.version >= NCH_VERSION_V3 && hdr.exp_index_size >= (uint64_t)total_experts_ * sizeof(Nch3ExpertEntry)) {
+            HANDLE hIdx = CreateFileA(nch_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (hIdx == INVALID_HANDLE_VALUE) {
+                fprintf(stderr, "[cache] ERROR: Cannot open %s to load NCH3 expert index (err=%lu)\n",
+                        nch_path.c_str(), GetLastError());
+                return false;
+            }
+            exp_index_.resize(total_experts_);
+            LARGE_INTEGER li{}; li.QuadPart = (LONGLONG)hdr.exp_index_offset;
+            bool ok_idx = SetFilePointerEx(hIdx, li, nullptr, FILE_BEGIN) != 0;
+            uint8_t* p = (uint8_t*)exp_index_.data();
+            uint64_t rem = (uint64_t)total_experts_ * sizeof(Nch3ExpertEntry);
+            while (ok_idx && rem > 0) {
+                DWORD chunk = (rem > (1ULL << 27)) ? (1U << 27) : (DWORD)rem;
+                DWORD got = 0;
+                if (!ReadFile(hIdx, p, chunk, &got, nullptr) || got == 0) { ok_idx = false; break; }
+                p += got; rem -= got;
+            }
+            CloseHandle(hIdx);
+            if (!ok_idx) {
+                fprintf(stderr, "[cache] ERROR: Failed reading NCH3 expert index (%u entries)\n", total_experts_);
+                exp_index_.clear();
+                return false;
+            }
+            for (uint32_t g = 0; g < total_experts_; ++g) {
+                const auto& e = exp_index_[g];
+                if (e.disk_bytes == 0 || e.disk_bytes > blob_bytes_ ||
+                    (e.disk_offset & (NCH_PAGE - 1)) != 0 || (e.disk_bytes & (NCH_PAGE - 1)) != 0) {
+                    fprintf(stderr, "[cache] ERROR: Invalid NCH3 index entry gid=%u off=%llu len=%u (slot=%llu)\n",
+                            g, (unsigned long long)e.disk_offset, e.disk_bytes, (unsigned long long)blob_bytes_);
+                    exp_index_.clear();
+                    return false;
+                }
+            }
+        }
 
         hDirect_ = CreateFileA(
             nch_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -662,18 +700,19 @@ public:
             int queued = 0;
             for (int i = 0; i < n; ++i) {
                 uint8_t* dst = pool_mem_ + (uint64_t)slots[i] * blob_bytes_;
-                uint64_t off = hdr_.tier1_offset + (uint64_t)gids[i] * blob_bytes_;
+                uint64_t off = expert_disk_off(gids[i]);
+                uint32_t len = expert_disk_bytes(gids[i]);
                 cqe_done_[b][i] = 0;
                 cqe_slot_map_[b][i] = slots[i];
                 UINT_PTR ud = (UINT_PTR)(((uint64_t)b << 16) | (uint64_t)i);
                 HRESULT hr = fn_read_file_(ioring_, href, ioring_buf_ref(slots[i], dst),
-                                           (UINT32)blob_bytes_, off, ud, IOSQE_FLAGS_NONE);
+                                           len, off, ud, IOSQE_FLAGS_NONE);
                 if (SUCCEEDED(hr)) { queued++; ioring_inflight_total_++; }
                 else {
                     OVERLAPPED ov{}; ov.Offset = (DWORD)(off & 0xFFFFFFFFULL); ov.OffsetHigh = (DWORD)(off >> 32);
                     ov.hEvent = io_events_[b][i]; ResetEvent(io_events_[b][i]);
                     DWORD got = 0;
-                    if (!ReadFile(hDirect_, dst, (DWORD)blob_bytes_, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
+                    if (!ReadFile(hDirect_, dst, len, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
                         GetOverlappedResult(hDirect_, &ov, &got, TRUE);
                     }
                     cqe_done_[b][i] = 1;
@@ -700,12 +739,13 @@ public:
             int npend = 0;
             for (int i = 0; i < n; ++i) {
                 uint8_t* dst = pool_mem_ + (uint64_t)slots[i] * blob_bytes_;
-                uint64_t off = hdr_.tier1_offset + (uint64_t)gids[i] * blob_bytes_;
+                uint64_t off = expert_disk_off(gids[i]);
+                uint32_t len = expert_disk_bytes(gids[i]);
                 OVERLAPPED& ov = io_ovs_[b][i]; std::memset(&ov, 0, sizeof(ov));
                 ov.Offset = (DWORD)(off & 0xFFFFFFFFULL); ov.OffsetHigh = (DWORD)(off >> 32);
                 ov.hEvent = io_events_[b][i]; ResetEvent(io_events_[b][i]);
                 DWORD got = 0;
-                if (!ReadFile(hDirect_, dst, (DWORD)blob_bytes_, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
+                if (!ReadFile(hDirect_, dst, len, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
                     pending_events_[b][npend++] = io_events_[b][i];
                 }
             }
@@ -799,16 +839,17 @@ public:
                 }
                 w.ptrs[i] = dst;
 
-                uint64_t off = hdr_.tier1_offset + (uint64_t)gid * blob_bytes_;
+                uint64_t off = expert_disk_off(gid);
+                uint32_t len = expert_disk_bytes(gid);
                 cqe_done_[b][io_idx] = 0;
                 cqe_slot_map_[b][io_idx] = slot;
                 UINT_PTR ud = (UINT_PTR)(((uint64_t)b << 16) | (uint64_t)io_idx);
-                io_items_[queued++] = { b, io_idx, slot, dst, off, ud };
+                io_items_[queued++] = { b, io_idx, slot, dst, off, len, ud };
                 w.pending_idx[i] = io_idx;
                 w.n_pending++;
                 ioring_inflight_total_.fetch_add(1, std::memory_order_relaxed);
-                stats_.ssd_bytes_read   += blob_bytes_;
-                stats_.macro_bytes_read += blob_bytes_;
+                stats_.ssd_bytes_read   += len;
+                stats_.macro_bytes_read += len;
                 io_idx++;
             }
             if (queued > 0) {
@@ -838,7 +879,8 @@ public:
             }
             w.ptrs[i] = dst;
 
-            uint64_t off = hdr_.tier1_offset + (uint64_t)gid * blob_bytes_;
+            uint64_t off = expert_disk_off(gid);
+            uint32_t len = expert_disk_bytes(gid);
             OVERLAPPED& ov = io_ovs_[b][io_idx];
             std::memset(&ov, 0, sizeof(ov));
             ov.Offset     = (DWORD)(off & 0xFFFFFFFFULL);
@@ -846,7 +888,7 @@ public:
             ov.hEvent     = io_events_[b][io_idx];
             ResetEvent(io_events_[b][io_idx]);
             DWORD got = 0;
-            BOOL ok = ReadFile(hDirect_, dst, (DWORD)blob_bytes_, &got, &ov);
+            BOOL ok = ReadFile(hDirect_, dst, len, &got, &ov);
             if (!ok) {
                 if (GetLastError() == ERROR_IO_PENDING) {
                     w.pending_idx[i] = io_idx;
@@ -857,8 +899,8 @@ public:
             } else {
                 if (slot >= 0) slot_inflight_[slot] = 0;
             }
-            stats_.ssd_bytes_read   += blob_bytes_;
-            stats_.macro_bytes_read += blob_bytes_;
+            stats_.ssd_bytes_read   += len;
+            stats_.macro_bytes_read += len;
             io_idx++;
         }
     }
@@ -1448,7 +1490,7 @@ private:
             for (int k = 0; k < n; ++k) {
                 const IoSubmitItem& it = io_items_[k];
                 HRESULT hr = fn_read_file_(ioring_, href, ioring_buf_ref(it.slot, it.dst),
-                                           (UINT32)blob_bytes_, it.off, it.ud, IOSQE_FLAGS_NONE);
+                                           it.len, it.off, it.ud, IOSQE_FLAGS_NONE);
                 if (SUCCEEDED(hr)) {
                     queued++;
                     if (split_k > 0 && k + 1 == split_k) {
@@ -1466,7 +1508,7 @@ private:
                     ov.hEvent = io_events_[it.bank][it.io_idx];
                     ResetEvent(io_events_[it.bank][it.io_idx]);
                     DWORD got = 0;
-                    if (!ReadFile(hDirect_, it.dst, (DWORD)blob_bytes_, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
+                    if (!ReadFile(hDirect_, it.dst, it.len, &got, &ov) && GetLastError() == ERROR_IO_PENDING) {
                         GetOverlappedResult(hDirect_, &ov, &got, TRUE);
                     }
                     cqe_done_[it.bank][it.io_idx] = 1;
@@ -1787,15 +1829,16 @@ private:
                 }
                 batch.ptrs[i] = dst;
 
-                uint64_t off = hdr_.tier1_offset + (uint64_t)gid * blob_bytes_;
+                uint64_t off = expert_disk_off(gid);
+                uint32_t len = expert_disk_bytes(gid);
                 cqe_done_[b][io_idx] = 0;
                 cqe_slot_map_[b][io_idx] = slot;
                 UINT_PTR ud = (UINT_PTR)(((uint64_t)b << 16) | (uint64_t)io_idx);
-                io_items_[queued++] = { b, io_idx, slot, dst, off, ud };
+                io_items_[queued++] = { b, io_idx, slot, dst, off, len, ud };
                 batch.pending_idx[i] = io_idx;
                 batch.n_pending++;
                 ioring_inflight_total_.fetch_add(1, std::memory_order_relaxed);
-                stats_.ssd_bytes_read += blob_bytes_;
+                stats_.ssd_bytes_read += len;
                 io_idx++;
             }
             if (queued > 0) {
@@ -1829,7 +1872,8 @@ private:
             }
             batch.ptrs[i] = dst;
 
-            uint64_t off = hdr_.tier1_offset + (uint64_t)gid * blob_bytes_;
+            uint64_t off = expert_disk_off(gid);
+            uint32_t len = expert_disk_bytes(gid);
             OVERLAPPED& ov = io_ovs_[b][io_idx];
             std::memset(&ov, 0, sizeof(ov));
             ov.Offset     = (DWORD)(off & 0xFFFFFFFFULL);
@@ -1838,7 +1882,7 @@ private:
             ResetEvent(io_events_[b][io_idx]);
 
             DWORD got = 0;
-            BOOL ok = ReadFile(hDirect_, dst, (DWORD)blob_bytes_, &got, &ov);
+            BOOL ok = ReadFile(hDirect_, dst, len, &got, &ov);
             if (!ok) {
                 DWORD err = GetLastError();
                 if (err == ERROR_IO_PENDING) {
@@ -1852,7 +1896,7 @@ private:
                 if (slot >= 0) slot_inflight_[slot] = 0;
                 batch.n_ready++;
             }
-            stats_.ssd_bytes_read += blob_bytes_;
+            stats_.ssd_bytes_read += len;
             io_idx++;
         }
     }
@@ -2022,15 +2066,35 @@ private:
         HANDLE hSeq = CreateFileA(nch_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                   OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hSeq == INVALID_HANDLE_VALUE) return;
-        LARGE_INTEGER li{}; li.QuadPart = (LONGLONG)hdr_.tier1_offset;
-        SetFilePointerEx(hSeq, li, nullptr, FILE_BEGIN);
-        uint8_t* dst = pool_mem_;
-        uint64_t rem = (uint64_t)total_experts_ * blob_bytes_;
-        while (rem > 0) {
-            DWORD chunk = (rem > (1ULL << 27)) ? (1U << 27) : (DWORD)rem;
-            DWORD got = 0;
-            if (!ReadFile(hSeq, dst, chunk, &got, nullptr) || got == 0) break;
-            dst += got; rem -= got;
+        if (exp_index_.empty()) {
+            LARGE_INTEGER li{}; li.QuadPart = (LONGLONG)hdr_.tier1_offset;
+            SetFilePointerEx(hSeq, li, nullptr, FILE_BEGIN);
+            uint8_t* dst = pool_mem_;
+            uint64_t rem = (uint64_t)total_experts_ * blob_bytes_;
+            while (rem > 0) {
+                DWORD chunk = (rem > (1ULL << 27)) ? (1U << 27) : (DWORD)rem;
+                DWORD got = 0;
+                if (!ReadFile(hSeq, dst, chunk, &got, nullptr) || got == 0) break;
+                dst += got; rem -= got;
+            }
+        } else {
+            uint64_t file_pos = UINT64_MAX;
+            for (uint32_t g = 0; g < total_experts_; ++g) {
+                uint64_t off = expert_disk_off(g);
+                uint32_t len = expert_disk_bytes(g);
+                if (file_pos != off) {
+                    LARGE_INTEGER li{}; li.QuadPart = (LONGLONG)off;
+                    SetFilePointerEx(hSeq, li, nullptr, FILE_BEGIN);
+                    file_pos = off;
+                }
+                uint8_t* dst = pool_mem_ + (uint64_t)g * blob_bytes_;
+                uint32_t rem = len;
+                while (rem > 0) {
+                    DWORD got = 0;
+                    if (!ReadFile(hSeq, dst, rem, &got, nullptr) || got == 0) break;
+                    dst += got; rem -= got; file_pos += got;
+                }
+            }
         }
         CloseHandle(hSeq);
         for (uint32_t g = 0; g < total_experts_; ++g) {
@@ -2045,7 +2109,22 @@ private:
                total_experts_, s, ((double)hdr_.tier1_size / 1e9) / std::max(0.01, s));
     }
 
+    inline uint64_t expert_disk_off(uint32_t gid) const {
+        if (!exp_index_.empty() && gid < exp_index_.size()) {
+            return hdr_.tier1_offset + exp_index_[gid].disk_offset;
+        }
+        return hdr_.tier1_offset + (uint64_t)gid * blob_bytes_;
+    }
+
+    inline uint32_t expert_disk_bytes(uint32_t gid) const {
+        if (!exp_index_.empty() && gid < exp_index_.size()) {
+            return exp_index_[gid].disk_bytes;
+        }
+        return (uint32_t)blob_bytes_;
+    }
+
     NchHeader hdr_{};
+    std::vector<Nch3ExpertEntry> exp_index_;
     uint32_t  n_moe_layers_  = 0;
     uint32_t  n_experts_     = 0;
     uint32_t  total_experts_ = 0;
@@ -2086,6 +2165,7 @@ private:
         int32_t  slot;
         uint8_t* dst;
         uint64_t off;
+        uint32_t len;
         UINT_PTR ud;
     };
     IoSubmitItem      io_items_[MAX_IO]{};

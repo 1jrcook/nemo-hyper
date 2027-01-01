@@ -459,7 +459,7 @@ public:
         std::string vpath = cfg.mmproj_path;
         if (vpath.empty()) {
             std::string base = model_path;
-            for (const char* ext : { ".gguf", ".nch2", ".nch" }) {
+            for (const char* ext : { ".gguf", ".nch3", ".nch2", ".nch" }) {
                 size_t el = std::strlen(ext);
                 if (base.size() > el && _stricmp(base.c_str() + base.size() - el, ext) == 0) {
                     base = base.substr(0, base.size() - el);
@@ -2440,7 +2440,7 @@ public:
                eng.vision.ready() ? "ready" : "off",
                SpecController::mode_name(eng.spec_ctrl.mode),
                eng.model.store.stats().using_ioring ? "on" : "off",
-               eng.model.is_v2_col_w2 ? "NCH2" : "NCH1");
+               eng.model.is_v3_compact ? "NCH3" : (eng.model.is_v2_col_w2 ? "NCH2" : "NCH1"));
         fflush(stdout);
 
         while (!g_stop_req_.load(std::memory_order_acquire)) {
@@ -2696,7 +2696,7 @@ private:
         }
         if (path == "/health") {
             std::string body_j = "{\"status\":\"ok\",\"engine\":\"nemo-hyper\",\"version\":3,\"format\":\"" +
-                std::string(eng.model.is_v2_col_w2 ? "NCH2" : "NCH1") +
+                std::string(eng.model.is_v3_compact ? "NCH3" : (eng.model.is_v2_col_w2 ? "NCH2" : "NCH1")) +
                 "\",\"ctx_size\":" + std::to_string(eng.ctx_size) +
                 ",\"npu\":\"" + std::string(eng.model.use_npu ? "HTP0" : "off") +
                 "\",\"gpu\":\"" + std::string(eng.model.use_gpu ? "Adreno" : "off") +
@@ -2775,7 +2775,7 @@ private:
                 "\"disk_pinned_entries\":%zu,\"disk_pinned_mb\":%.1f,\"parked\":%s,"
                 "\"dsa_prune_pct\":%.1f,"
                 "\"vision_ready\":%s,\"vision_loaded\":%s,\"vision_hits\":%llu,\"vision_misses\":%llu}",
-                eng.model.is_v2_col_w2 ? "NCH2" : "NCH1",
+                eng.model.is_v3_compact ? "NCH3" : (eng.model.is_v2_col_w2 ? "NCH2" : "NCH1"),
                 eng.ctx_size,
                 (unsigned long long)eng.total_requests.load(std::memory_order_relaxed),
                 (unsigned long long)eng.total_gen_tokens.load(std::memory_order_relaxed),

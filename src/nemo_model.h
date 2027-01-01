@@ -16,6 +16,7 @@
 #include "ablit_sidecar.h"
 #include "thread_pool.h"
 #include "kernels_arm64.h"
+#include "nch3_compact.h"
 #include "rht_q4_arm64.h"
 #include "paged_kv.h"
 #include "expert_cache.h"
@@ -211,7 +212,8 @@ class NemoModel {
 public:
     NchHeader        hdr{};
     ExpertBlobLayout exp_layout{};
-    bool             is_v2_col_w2 = false; // true if NCH2 (column-major ReLU^2 sparse w2!)
+    bool             is_v2_col_w2  = false; // true if NCH2/NCH3 (column-major ReLU^2 sparse w2!)
+    bool             is_v3_compact = false; // true if NCH3 (lossless compact MXFP4: dead-unit prune + grp4 E8M0 scale palette!)
     TekkenTokenizer  tokenizer;
     ExpertStore      store;
     HexagonNpu       npu;
@@ -342,9 +344,11 @@ public:
         close();
         std::string nch_path = path_in;
         if (nch_path.size() >= 5 && _stricmp(nch_path.c_str() + nch_path.size() - 5, ".gguf") == 0) {
-            // Prefer .nch2 if sibling exists, else .nch
+            // Prefer .nch3 if sibling exists, else .nch2, else .nch
             std::string base = nch_path.substr(0, nch_path.size() - 5);
-            if (GetFileAttributesA((base + ".nch2").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (GetFileAttributesA((base + ".nch3").c_str()) != INVALID_FILE_ATTRIBUTES) {
+                nch_path = base + ".nch3";
+            } else if (GetFileAttributesA((base + ".nch2").c_str()) != INVALID_FILE_ATTRIBUTES) {
                 nch_path = base + ".nch2";
             } else {
                 nch_path = base + ".nch";
@@ -379,7 +383,8 @@ public:
             CloseHandle(h);
             return false;
         }
-        is_v2_col_w2 = (hdr.version >= NCH_VERSION_V2);
+        is_v2_col_w2  = (hdr.version >= NCH_VERSION_V2);
+        is_v3_compact = (hdr.version >= NCH_VERSION_V3);
         exp_layout = compute_expert_layout(hdr.cfg.expert_latent_dim, hdr.cfg.expert_hidden_dim);
 
         // 1. Load compact Tekken v15 tokenizer
@@ -1058,7 +1063,7 @@ public:
 
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[nemo-hyper] Loaded NemoChonk-Nano-95B v4.0 (%s) in %.2f s | npu=%s (q*=%d%%/%d%%) | gpu=%s (lm=%d%%/%d%%) | experts=%u/%u (virt=%u)\n",
-               is_v2_col_w2 ? "NCH2-sparse-w2" : "NCH1",
+               is_v3_compact ? "NCH3-compact" : (is_v2_col_w2 ? "NCH2-sparse-w2" : "NCH1"),
                load_s, use_npu ? "HTP0" : "off", q_star_m1, q_star_m4,
                use_gpu ? "Adreno" : "off", gpu.lm_pct_m1, gpu.lm_pct_m4,
                store.active_slots(), hdr.cfg.n_moe_layers * hdr.cfg.n_experts, store.num_slots());
@@ -2016,6 +2021,7 @@ public:
         if (n_idx <= 0) return;
         const int n_threads = std::min(pool.num_threads(), Scratch::MAX_TL);
         const bool col_w2 = is_v2_col_w2;
+        const bool v3_compact = is_v3_compact;
 
         // v3.9 Adaptive H-Slice L1D-Hot MoE Scheduler (16/16 Oryon cores saturated even for n_idx = 1, 2, 3!):
         //   n_idx == 1 -> 16 x 256-row slices (all 16 cores on BOTH w1 & sparse w2 in 1 barrier!)
@@ -2045,11 +2051,12 @@ public:
                 const ExpertStore::PrefetchBatch* batch;
                 const int* wi_list;
                 int u_start, total_jobs, M, sl_shift, sl_mask, slice_h;
+                bool v3_compact;
                 size_t acc_floats;
                 Scratch* sc;
                 uint8_t* used_tl;
                 std::atomic<int>* cursor;
-            } sctx{ this, &plan, &batch, sorted_wi, u_start, total_jobs, M, sl_shift, n_slices - 1, slice_h, acc_floats, &sc, used_tl, &cursor };
+            } sctx{ this, &plan, &batch, sorted_wi, u_start, total_jobs, M, sl_shift, n_slices - 1, slice_h, v3_compact, acc_floats, &sc, used_tl, &cursor };
 
             pool.run([](void* raw, int tid, int) {
                 auto* c = (SliceCtx*)raw;
@@ -2069,10 +2076,57 @@ public:
                     }
                     const int idx = job >> c->sl_shift;
                     const int sl  = job & c->sl_mask;
-                    const int h0  = sl * sh;
                     const int wi  = c->wi_list[idx];
                     const int u   = c->u_start + wi;
                     const uint8_t* blob  = c->batch->ptrs[wi];
+
+                    if (c->v3_compact) {
+                        const auto* bh  = (const Nch3BlobHeader*)blob;
+                        const int n_pad = (int)bh->n_pad;
+                        const int n_sl  = c->sl_mask + 1;
+                        const int sh_e  = (((n_pad + n_sl - 1) / n_sl) + 3) & ~3;
+                        const int h0    = sl * sh_e;
+                        const int h1    = std::min(h0 + sh_e, n_pad);
+                        if (h0 >= h1) continue;
+                        const int cur_h = h1 - h0;
+                        const uint8_t*  w1_qs  = blob + bh->w1_qs_off + (size_t)h0 * 384;
+                        const uint32_t* w1_tab = (const uint32_t*)(blob + bh->w1_sc_tab_off) + (h0 >> 2);
+                        const uint8_t*  w1_dat = blob + bh->w1_sc_dat_off;
+                        const uint8_t*  w2_qs  = blob + bh->w2_qs_off + (size_t)h0 * 384;
+                        const uint32_t* w2_tab = (const uint32_t*)(blob + bh->w2_sc_tab_off) + (h0 >> 2);
+                        const uint8_t*  w2_dat = blob + bh->w2_sc_dat_off;
+
+                        const int nt = c->plan->exp_tok_count[u];
+                        if (nt == 1) {
+                            const int m    = c->plan->exp_tok_idx[u][0];
+                            const float wt = c->plan->exp_tok_w[u][0];
+                            nch3_gemv_w1_range(w1_qs, w1_tab, w1_dat,
+                                               c->sc->qx_768.data() + (size_t)m * 768,
+                                               c->sc->sx_768.data() + (size_t)m * 24,
+                                               mh, 0, cur_h);
+                            nch3_gemv_w2_col_sparse(w2_qs, w2_tab, w2_dat, mh, my_acc + (size_t)m * 768, cur_h, wt);
+                        } else {
+                            for (int off = 0; off < nt; off += 8) {
+                                const int cur_nt = std::min(8, nt - off);
+                                const int8_t* qx_in[8];  const float* sx_in[8];
+                                float* h_ptrs[8];        float* acc_ptrs[8];
+                                float wts[8];
+                                for (int k = 0; k < cur_nt; ++k) {
+                                    int m = c->plan->exp_tok_idx[u][off + k];
+                                    qx_in[k]    = c->sc->qx_768.data() + (size_t)m * 768;
+                                    sx_in[k]    = c->sc->sx_768.data() + (size_t)m * 24;
+                                    h_ptrs[k]   = mh + (size_t)k * cur_h;
+                                    acc_ptrs[k] = my_acc + (size_t)m * 768;
+                                    wts[k]      = c->plan->exp_tok_w[u][off + k];
+                                }
+                                nch3_gemm_w1_batched_range(w1_qs, w1_tab, w1_dat, qx_in, sx_in, h_ptrs, cur_nt, 0, cur_h);
+                                nch3_gemm_w2_col_sparse_batched(w2_qs, w2_tab, w2_dat, h_ptrs, acc_ptrs, wts, cur_nt, cur_h);
+                            }
+                        }
+                        continue;
+                    }
+
+                    const int h0  = sl * sh;
                     const uint8_t* w1_qs = blob + c->self->exp_layout.w1_qs_off + (size_t)h0 * 384;
                     const uint8_t* w1_sc = blob + c->self->exp_layout.w1_sc_off + (size_t)h0 * 24;
                     const uint8_t* w2_qs = blob + c->self->exp_layout.w2_qs_off + (size_t)h0 * 384;
@@ -2142,12 +2196,12 @@ public:
                 const ExpertStore::PrefetchBatch* batch;
                 const int* wi_list;
                 int u_start, n_idx, M;
-                bool col_w2;
+                bool col_w2, v3_compact;
                 size_t acc_floats;
                 Scratch* sc;
                 uint8_t* used_tl;
                 std::atomic<int>* cursor;
-            } ctx{ this, &plan, &batch, sorted_wi, u_start, cnt_clamped, M, col_w2, acc_floats, &sc, used_tl, &cursor };
+            } ctx{ this, &plan, &batch, sorted_wi, u_start, cnt_clamped, M, col_w2, v3_compact, acc_floats, &sc, used_tl, &cursor };
 
             pool.run([](void* raw, int tid, int) {
                 auto* c = (EpCtx*)raw;
@@ -2169,6 +2223,55 @@ public:
                     int wi = c->wi_list[idx];
                     int u  = c->u_start + wi;
                     const uint8_t* blob  = c->batch->ptrs[wi];
+                    if (c->v3_compact) {
+                        const auto* bh = (const Nch3BlobHeader*)blob;
+                        const int n_pad = (int)bh->n_pad;
+                        if (n_pad <= 0) continue;
+                        const uint8_t*  w1_qs  = blob + bh->w1_qs_off;
+                        const uint32_t* w1_tab = (const uint32_t*)(blob + bh->w1_sc_tab_off);
+                        const uint8_t*  w1_dat = blob + bh->w1_sc_dat_off;
+                        const uint8_t*  w2_qs  = blob + bh->w2_qs_off;
+                        const uint32_t* w2_tab = (const uint32_t*)(blob + bh->w2_sc_tab_off);
+                        const uint8_t*  w2_dat = blob + bh->w2_sc_dat_off;
+                        int nt = c->plan->exp_tok_count[u];
+                        if (nt == 1) {
+                            int m    = c->plan->exp_tok_idx[u][0];
+                            float wt = c->plan->exp_tok_w[u][0];
+                            nch3_gemv_w1_range(w1_qs, w1_tab, w1_dat,
+                                               c->sc->qx_768.data() + (size_t)m * 768,
+                                               c->sc->sx_768.data() + (size_t)m * 24,
+                                               my_h, 0, n_pad);
+                            nch3_gemv_w2_col_sparse(w2_qs, w2_tab, w2_dat, my_h, my_acc + (size_t)m * 768, n_pad, wt);
+                        } else {
+                            alignas(64) float loc_acc[8 * 768];
+                            for (int off = 0; off < nt; off += 8) {
+                                int cur_nt = std::min(8, nt - off);
+                                const int8_t* qx_in[8];  const float* sx_in[8];  float* h_ptrs[8];
+                                float* acc_ptrs[8];      float wts[8];           int tok_m[8];
+                                std::memset(loc_acc, 0, (size_t)cur_nt * 768 * sizeof(float));
+                                for (int k = 0; k < cur_nt; ++k) {
+                                    int m = c->plan->exp_tok_idx[u][off + k];
+                                    tok_m[k]    = m;
+                                    qx_in[k]    = c->sc->qx_768.data() + (size_t)m * 768;
+                                    sx_in[k]    = c->sc->sx_768.data() + (size_t)m * 24;
+                                    h_ptrs[k]   = my_h + (size_t)k * n_pad;
+                                    acc_ptrs[k] = loc_acc + (size_t)k * 768;
+                                    wts[k]      = c->plan->exp_tok_w[u][off + k];
+                                }
+                                nch3_gemm_w1_batched_range(w1_qs, w1_tab, w1_dat, qx_in, sx_in, h_ptrs, cur_nt, 0, n_pad);
+                                nch3_gemm_w2_col_sparse_batched(w2_qs, w2_tab, w2_dat, h_ptrs, acc_ptrs, wts, cur_nt, n_pad);
+                                for (int k = 0; k < cur_nt; ++k) {
+                                    float* dst = my_acc + (size_t)tok_m[k] * 768;
+                                    const float* src = loc_acc + (size_t)k * 768;
+                                    for (int j = 0; j < 768; j += 8) {
+                                        vst1q_f32(dst + j + 0, vaddq_f32(vld1q_f32(dst + j + 0), vld1q_f32(src + j + 0)));
+                                        vst1q_f32(dst + j + 4, vaddq_f32(vld1q_f32(dst + j + 4), vld1q_f32(src + j + 4)));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     const uint8_t* w1_qs = blob + c->self->exp_layout.w1_qs_off;
                     const uint8_t* w1_sc = blob + c->self->exp_layout.w1_sc_off;
                     const uint8_t* w2_qs = blob + c->self->exp_layout.w2_qs_off;
@@ -2250,6 +2353,49 @@ public:
             int wi = wi_list[idx];
             int u  = u_start + wi;
             const uint8_t* blob  = batch.ptrs[wi];
+            if (v3_compact) {
+                const auto* bh = (const Nch3BlobHeader*)blob;
+                const int n_pad = (int)bh->n_pad;
+                if (n_pad <= 0) continue;
+                const int n_grp = n_pad >> 2;
+                const uint8_t*  w1_qs  = blob + bh->w1_qs_off;
+                const uint32_t* w1_tab = (const uint32_t*)(blob + bh->w1_sc_tab_off);
+                const uint8_t*  w1_dat = blob + bh->w1_sc_dat_off;
+                const uint8_t*  w2_qs  = blob + bh->w2_qs_off;
+                const uint32_t* w2_tab = (const uint32_t*)(blob + bh->w2_sc_tab_off);
+                const uint8_t*  w2_dat = blob + bh->w2_sc_dat_off;
+                int nt = plan.exp_tok_count[u];
+                if (nt == 1) {
+                    int m = plan.exp_tok_idx[u][0];
+                    float wt = plan.exp_tok_w[u][0];
+                    const int8_t* qx = sc.qx_768.data() + (size_t)m * 768;
+                    const float*  sx = sc.sx_768.data() + (size_t)m * 24;
+                    float*        eh = sc.exp_h.data();
+                    pool.parallel_for(n_grp, [&](int g0, int g1, int) {
+                        nch3_gemv_w1_range(w1_qs, w1_tab, w1_dat, qx, sx, eh, g0 * 4, g1 * 4);
+                    }, 8);
+                    nch3_gemv_w2_col_sparse(w2_qs, w2_tab, w2_dat, eh, sc.latent_acc.data() + (size_t)m * 768, n_pad, wt);
+                } else {
+                    for (int off = 0; off < nt; off += 8) {
+                        int cur_nt = std::min(8, nt - off);
+                        const int8_t* qx_in[8];  const float* sx_in[8];  float* h_ptrs[8];
+                        float* acc_ptrs[8];      float wts[8];
+                        for (int k = 0; k < cur_nt; ++k) {
+                            int m = plan.exp_tok_idx[u][off + k];
+                            qx_in[k]    = sc.qx_768.data() + (size_t)m * 768;
+                            sx_in[k]    = sc.sx_768.data() + (size_t)m * 24;
+                            h_ptrs[k]   = sc.exp_h.data() + (size_t)k * n_pad;
+                            acc_ptrs[k] = sc.latent_acc.data() + (size_t)m * 768;
+                            wts[k]      = plan.exp_tok_w[u][off + k];
+                        }
+                        pool.parallel_for(n_grp, [&](int g0, int g1, int) {
+                            nch3_gemm_w1_batched_range(w1_qs, w1_tab, w1_dat, qx_in, sx_in, h_ptrs, cur_nt, g0 * 4, g1 * 4);
+                        }, 8);
+                        nch3_gemm_w2_col_sparse_batched(w2_qs, w2_tab, w2_dat, h_ptrs, acc_ptrs, wts, cur_nt, n_pad);
+                    }
+                }
+                continue;
+            }
             const uint8_t* w1_qs = blob + exp_layout.w1_qs_off;
             const uint8_t* w1_sc = blob + exp_layout.w1_sc_off;
             const uint8_t* w2_qs = blob + exp_layout.w2_qs_off;
@@ -4056,7 +4202,7 @@ public:
                     std::vector<uint32_t> gpu_tile_hoff;
                     const uint8_t* mb_base = store.macro_buf_ptr(cur_pp);
                     const size_t   mb_sz   = store.macro_buf_bytes();
-                    const bool can_gpu_macro = use_gpu && is_v2_col_w2 && gpu.macro_w1_pct > 0 &&
+                    const bool can_gpu_macro = use_gpu && is_v2_col_w2 && !is_v3_compact && gpu.macro_w1_pct > 0 &&
                                                mb_base != nullptr && M <= 1024 &&
                                                gpu.register_macro_buf(cur_pp, (uint8_t*)mb_base, mb_sz);
 
@@ -4124,9 +4270,10 @@ public:
                             int t_end;
                             size_t acc_floats;
                             bool col_w2;
+                            bool v3_compact;
                         } tctx{ this, &waves[cur_pp], act_eids + e_off, wave_tiles.data(), exp_toks, exp_wts,
                                 m_qx768.data(), m_sx768.data(), m_tl_acc.data(), &sc, used_tl,
-                                &cursor, t_end, acc_floats, is_v2_col_w2 };
+                                &cursor, t_end, acc_floats, is_v2_col_w2, is_v3_compact };
 
                         int active_nt = std::min(n_threads, t_end - t_begin);
                         pool.run([](void* raw, int tid, int) {
@@ -4148,14 +4295,48 @@ public:
                                 const MoeTile tl = c->tiles[idx];
                                 const int eid = c->act_eids[tl.wi];
                                 const uint8_t* blob  = c->wave->ptrs[tl.wi];
+                                const auto& toks  = c->exp_toks[eid];
+                                const auto& wts_v = c->exp_wts[eid];
+                                const int cur_nt  = tl.cur_nt;
+                                if (c->v3_compact) {
+                                    const auto* bh = (const Nch3BlobHeader*)blob;
+                                    const int n_pad = (int)bh->n_pad;
+                                    if (n_pad <= 0) continue;
+                                    const uint8_t*  w1_qs  = blob + bh->w1_qs_off;
+                                    const uint32_t* w1_tab = (const uint32_t*)(blob + bh->w1_sc_tab_off);
+                                    const uint8_t*  w1_dat = blob + bh->w1_sc_dat_off;
+                                    const uint8_t*  w2_qs  = blob + bh->w2_qs_off;
+                                    const uint32_t* w2_tab = (const uint32_t*)(blob + bh->w2_sc_tab_off);
+                                    const uint8_t*  w2_dat = blob + bh->w2_sc_dat_off;
+                                    const int8_t* qx_in[4];  const float* sx_in[4];  float* h_ptrs[4];
+                                    float* acc_ptrs[4];      float wts[4];           int tok_m[4];
+                                    std::memset(loc_acc, 0, (size_t)cur_nt * 768 * sizeof(float));
+                                    for (int k = 0; k < cur_nt; ++k) {
+                                        int m = toks[tl.off + k];
+                                        tok_m[k]    = m;
+                                        qx_in[k]    = c->m_qx768 + (size_t)m * 768;
+                                        sx_in[k]    = c->m_sx768 + (size_t)m * 24;
+                                        h_ptrs[k]   = my_h + (size_t)k * n_pad;
+                                        acc_ptrs[k] = loc_acc + (size_t)k * 768;
+                                        wts[k]      = wts_v[tl.off + k];
+                                    }
+                                    nch3_gemm_w1_batched_range(w1_qs, w1_tab, w1_dat, qx_in, sx_in, h_ptrs, cur_nt, 0, n_pad);
+                                    nch3_gemm_w2_col_sparse_batched(w2_qs, w2_tab, w2_dat, h_ptrs, acc_ptrs, wts, cur_nt, n_pad);
+                                    for (int k = 0; k < cur_nt; ++k) {
+                                        float* dst = my_acc + (size_t)tok_m[k] * 768;
+                                        const float* src = loc_acc + (size_t)k * 768;
+                                        for (int j = 0; j < 768; j += 8) {
+                                            vst1q_f32(dst + j + 0, vaddq_f32(vld1q_f32(dst + j + 0), vld1q_f32(src + j + 0)));
+                                            vst1q_f32(dst + j + 4, vaddq_f32(vld1q_f32(dst + j + 4), vld1q_f32(src + j + 4)));
+                                        }
+                                    }
+                                    continue;
+                                }
                                 const uint8_t* w1_qs = blob + c->self->exp_layout.w1_qs_off;
                                 const uint8_t* w1_sc = blob + c->self->exp_layout.w1_sc_off;
                                 const uint8_t* w2_qs = blob + c->self->exp_layout.w2_qs_off;
                                 const uint8_t* w2_sc = blob + c->self->exp_layout.w2_sc_off;
 
-                                const auto& toks  = c->exp_toks[eid];
-                                const auto& wts_v = c->exp_wts[eid];
-                                const int cur_nt  = tl.cur_nt;
                                 const int8_t* qx_in[4];  const float* sx_in[4];  float* h_ptrs[4];
                                 const int8_t* qx_h[4];   const float* sx_h[4];   float* acc_ptrs[4];
                                 float wts[4];

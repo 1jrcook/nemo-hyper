@@ -16,7 +16,7 @@ static void print_usage() {
     printf(
         "nemo-hyper v4.0: Zero-Dependency C++20 ARM64 + Hexagon HTP0 NPU + Adreno X2-90 Tri-Engine + 1M Context + Vision Engine\n"
         "Usage:\n"
-        "  nemo-hyper.exe -m <model.gguf|model.nch|model.nch2> [options]\n"
+        "  nemo-hyper.exe -m <model.gguf|model.nch|model.nch2|model.nch3> [options]\n"
         "Options:\n"
         "  --serve                       Start multi-slot OpenAI/llama.cpp HTTP + SSE server\n"
         "  --host <ip>                   Bind host (default 127.0.0.1)\n"
@@ -571,7 +571,7 @@ int main(int argc, char** argv) {
 
     printf("[cli] Prompt (%zu tokens, fmt=%s, ioring=%s): ",
            req.prompt_tokens.size(),
-           eng.model.is_v2_col_w2 ? "NCH2" : "NCH1",
+           eng.model.is_v3_compact ? "NCH3" : (eng.model.is_v2_col_w2 ? "NCH2" : "NCH1"),
            eng.model.store.stats().using_ioring ? "on" : "off");
     for (size_t i = 0; i < std::min<size_t>(req.prompt_tokens.size(), 24); ++i) printf("%d ", req.prompt_tokens[i]);
     if (req.prompt_tokens.size() > 24) printf("...");

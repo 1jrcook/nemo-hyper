@@ -23,9 +23,11 @@
 
 namespace nch {
 
-static constexpr uint32_t NCH_MAGIC      = 0x3148434Eu; // "NCH1"
-static constexpr uint32_t NCH_VERSION    = 1;
-static constexpr uint32_t NCH_VERSION_V2 = 2;           // V2: column-major [4096, 768] w2 for ReLU^2 sparsity!
+static constexpr uint32_t NCH_MAGIC       = 0x3148434Eu; // "NCH1"
+static constexpr uint32_t NCH_VERSION     = 1;
+static constexpr uint32_t NCH_VERSION_V2  = 2;           // V2: column-major [4096, 768] w2 for ReLU^2 sparsity!
+static constexpr uint32_t NCH_VERSION_V3  = 3;           // V3: lossless compact MXFP4 (dead-unit prune + grp4 E8M0 scale palette!)
+static constexpr uint32_t NCH3_BLOB_MAGIC = 0x3348434Eu; // "NCH3"
 static constexpr uint32_t NCHV_MAGIC     = 0x5648434Eu; // "NCHV" Pixtral/Mistral-3+ Vision Sidecar
 static constexpr uint32_t NCHV_VERSION   = 1;
 static constexpr uint64_t NCH_PAGE       = 4096;
@@ -193,10 +195,37 @@ struct NchHeaderFields {
     uint64_t tier2_size;
     uint64_t tier2_row_bytes; // 3264
 
-    uint64_t tier1_offset;    // routed experts (MXFP4_SOA)
+    uint64_t tier1_offset;      // routed experts (MXFP4_SOA)
     uint64_t tier1_size;
-    uint64_t expert_blob_bytes; // 3,342,336
+    uint64_t expert_blob_bytes; // V1/V2: exact blob size (3,342,336); V3: max disk_bytes (RAM slot stride!)
+    uint64_t exp_index_offset;  // V3 only (0 in V1/V2): 4KB-aligned Nch3ExpertEntry[total_experts] table
+    uint64_t exp_index_size;    // V3 only (0 in V1/V2): byte size of index table (4KB-aligned)
 };
+
+// V3 per-expert disk directory entry (16 bytes -> 237 KB for 14,848 experts, 100% RAM resident!)
+struct Nch3ExpertEntry {
+    uint64_t disk_offset; // relative to hdr.tier1_offset (exact 4KB multiple!)
+    uint32_t disk_bytes;  // exact 4KB-aligned NVMe DMA size (<= hdr.expert_blob_bytes)
+    uint16_t n_live;      // live hidden units (0..4096)
+    uint16_t n_pad;       // (n_live + 3) & ~3
+};
+static_assert(sizeof(Nch3ExpertEntry) == 16, "Nch3ExpertEntry must be 16 bytes");
+
+// V3 per-expert compact blob header (64 bytes, 64B-aligned at start of every RAM slot!)
+struct Nch3BlobHeader {
+    uint32_t magic;         // NCH3_BLOB_MAGIC ("NCH3")
+    uint16_t n_live;        // live hidden units (0..4096)
+    uint16_t n_pad;         // (n_live + 3) & ~3
+    uint32_t w1_qs_off;     // 64B-aligned offset of live w1_qs [n_pad * 384]
+    uint32_t w2_qs_off;     // 64B-aligned offset of live col-major w2_qs [n_pad * 384]
+    uint32_t w1_sc_tab_off; // 64B-aligned offset of uint32_t[n_pad/4] offsets into w1_sc_dat
+    uint32_t w1_sc_dat_off; // 64B-aligned offset of grp=4 E8M0 palette-coded w1 scales
+    uint32_t w2_sc_tab_off; // 64B-aligned offset of uint32_t[n_pad/4] offsets into w2_sc_dat
+    uint32_t w2_sc_dat_off; // 64B-aligned offset of grp=4 E8M0 palette-coded w2 scales
+    uint32_t total_bytes;   // exact unpadded compact blob bytes (<= disk_bytes)
+    uint32_t reserved[7];
+};
+static_assert(sizeof(Nch3BlobHeader) == 64, "Nch3BlobHeader must be 64 bytes");
 
 struct NchHeader : NchHeaderFields {
     uint8_t  pad[4096 - sizeof(NchHeaderFields)];
