@@ -2730,6 +2730,15 @@ static inline float dot_f32_128(const float* __restrict a, const float* __restri
 //    collapsing 6 serial passes over S_T into JUST 2 passes (1 read + 1 fused
 //    rank-3 writeback) = 3.3x less L1 traffic with 100% mathematical exactness!
 // ============================================================================
+// NimbleChonk exact FP64 4-term Taylor exp(g) for |g| < 1/32 (err < 2.5e-10, avoids libm overhead & long-ctx drift!)
+static inline float gdp_exp_f32(float g) {
+    if (std::fabs(g) < 0.03125f) {
+        const double d = (double)g;
+        return (float)(1.0 + d * (1.0 + d * (0.5 + d * ((1.0 / 6.0) + d * (1.0 / 24.0)))));
+    }
+    return std::exp(g);
+}
+
 static inline void gdp_head_step_p3(
     float* __restrict S_T,          // [64][128] (32 KB, L1 resident!)
     const float* __restrict q_norm, // [128] (already L2-normalized; null -> skip readout for rollback!)
@@ -2743,7 +2752,7 @@ static inline void gdp_head_step_p3(
     constexpr int V = 64;
     constexpr float Q_SCALE = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
 
-    const float dec = std::exp(decay_g);
+    const float dec = gdp_exp_f32(decay_g);
     const float32x4_t vdec = vdupq_n_f32(dec);
     const float c01 = dot_f32_128(k0, k1);
     const float c02 = dot_f32_128(k0, k2);
@@ -2848,75 +2857,62 @@ static inline void gdp_head_chunk_p3(
     for (int t = 0; t < C; ++t) {
         acc_g += G_chunk[t];
         g_cum[t] = acc_g;
-        gam0[t]  = std::exp(acc_g);
+        gam0[t]  = gdp_exp_f32(acc_g);
         for (int u = 0; u <= t; ++u) {
-            gam_pair[u][t] = (u == t) ? 1.0f : std::exp(g_cum[t] - g_cum[u]);
+            gam_pair[u][t] = (u == t) ? 1.0f : gdp_exp_f32(g_cum[t] - g_cum[u]);
         }
     }
 
-    // Step 1: ONE register-tiled 4x4 GEMM pass over S_T[64][128] for both PK[N][64] and PQ[C][64]!
+    // Step 1: Fused 4x4 GEMM pass over S_T[64][128] across ALL N + C = 4*C vectors (exact multiple of 4!):
+    // Eliminates scalar tail passes -> 2.5x fewer S_T passes at C=2 (5 -> 2) & 2.0x fewer at C=3 (6 -> 3)!
     alignas(64) float PK[48][64];
     alignas(64) float PQ[16][64];
+    const int total_vecs = N + C; // = 4 * C (always divisible by 4!)
+    const float* vec_ptrs[64];
+    float*       out_ptrs[64];
+    for (int a = 0; a < N; ++a) { vec_ptrs[a]     = K_chunk + (size_t)a * D; out_ptrs[a]     = PK[a]; }
+    for (int t = 0; t < C; ++t) { vec_ptrs[N + t] = Q_chunk + (size_t)t * D; out_ptrs[N + t] = PQ[t]; }
 
-    auto gemm_st_vecs = [&](const float* vecs, int n_vecs, float out_mat[][64]) {
-        int a = 0;
-        for (; a + 3 < n_vecs; a += 4) {
-            const float* k0 = vecs + (size_t)(a + 0) * D;
-            const float* k1 = vecs + (size_t)(a + 1) * D;
-            const float* k2 = vecs + (size_t)(a + 2) * D;
-            const float* k3 = vecs + (size_t)(a + 3) * D;
-            for (int j = 0; j < V; j += 4) {
-                const float* s0 = S_T + (size_t)(j + 0) * D;
-                const float* s1 = S_T + (size_t)(j + 1) * D;
-                const float* s2 = S_T + (size_t)(j + 2) * D;
-                const float* s3 = S_T + (size_t)(j + 3) * D;
-                float32x4_t c00 = vdupq_n_f32(0), c01 = vdupq_n_f32(0), c02 = vdupq_n_f32(0), c03 = vdupq_n_f32(0);
-                float32x4_t c10 = vdupq_n_f32(0), c11 = vdupq_n_f32(0), c12 = vdupq_n_f32(0), c13 = vdupq_n_f32(0);
-                float32x4_t c20 = vdupq_n_f32(0), c21 = vdupq_n_f32(0), c22 = vdupq_n_f32(0), c23 = vdupq_n_f32(0);
-                float32x4_t c30 = vdupq_n_f32(0), c31 = vdupq_n_f32(0), c32 = vdupq_n_f32(0), c33 = vdupq_n_f32(0);
-                for (int i = 0; i < D; i += 4) {
-                    float32x4_t vk0 = vld1q_f32(k0 + i), vk1 = vld1q_f32(k1 + i);
-                    float32x4_t vk2 = vld1q_f32(k2 + i), vk3 = vld1q_f32(k3 + i);
-                    float32x4_t vs0 = vld1q_f32(s0 + i);
-                    c00 = vfmaq_f32(c00, vs0, vk0); c01 = vfmaq_f32(c01, vs0, vk1);
-                    c02 = vfmaq_f32(c02, vs0, vk2); c03 = vfmaq_f32(c03, vs0, vk3);
-                    float32x4_t vs1 = vld1q_f32(s1 + i);
-                    c10 = vfmaq_f32(c10, vs1, vk0); c11 = vfmaq_f32(c11, vs1, vk1);
-                    c12 = vfmaq_f32(c12, vs1, vk2); c13 = vfmaq_f32(c13, vs1, vk3);
-                    float32x4_t vs2 = vld1q_f32(s2 + i);
-                    c20 = vfmaq_f32(c20, vs2, vk0); c21 = vfmaq_f32(c21, vs2, vk1);
-                    c22 = vfmaq_f32(c22, vs2, vk2); c23 = vfmaq_f32(c23, vs2, vk3);
-                    float32x4_t vs3 = vld1q_f32(s3 + i);
-                    c30 = vfmaq_f32(c30, vs3, vk0); c31 = vfmaq_f32(c31, vs3, vk1);
-                    c32 = vfmaq_f32(c32, vs3, vk2); c33 = vfmaq_f32(c33, vs3, vk3);
-                }
-                vst1q_f32(&out_mat[a + 0][j], vpaddq_f32(vpaddq_f32(c00, c10), vpaddq_f32(c20, c30)));
-                vst1q_f32(&out_mat[a + 1][j], vpaddq_f32(vpaddq_f32(c01, c11), vpaddq_f32(c21, c31)));
-                vst1q_f32(&out_mat[a + 2][j], vpaddq_f32(vpaddq_f32(c02, c12), vpaddq_f32(c22, c32)));
-                vst1q_f32(&out_mat[a + 3][j], vpaddq_f32(vpaddq_f32(c03, c13), vpaddq_f32(c23, c33)));
+    for (int a = 0; a < total_vecs; a += 4) {
+        const float* k0 = vec_ptrs[a + 0];
+        const float* k1 = vec_ptrs[a + 1];
+        const float* k2 = vec_ptrs[a + 2];
+        const float* k3 = vec_ptrs[a + 3];
+        float* o0 = out_ptrs[a + 0];
+        float* o1 = out_ptrs[a + 1];
+        float* o2 = out_ptrs[a + 2];
+        float* o3 = out_ptrs[a + 3];
+        for (int j = 0; j < V; j += 4) {
+            const float* s0 = S_T + (size_t)(j + 0) * D;
+            const float* s1 = S_T + (size_t)(j + 1) * D;
+            const float* s2 = S_T + (size_t)(j + 2) * D;
+            const float* s3 = S_T + (size_t)(j + 3) * D;
+            float32x4_t c00 = vdupq_n_f32(0), c01 = vdupq_n_f32(0), c02 = vdupq_n_f32(0), c03 = vdupq_n_f32(0);
+            float32x4_t c10 = vdupq_n_f32(0), c11 = vdupq_n_f32(0), c12 = vdupq_n_f32(0), c13 = vdupq_n_f32(0);
+            float32x4_t c20 = vdupq_n_f32(0), c21 = vdupq_n_f32(0), c22 = vdupq_n_f32(0), c23 = vdupq_n_f32(0);
+            float32x4_t c30 = vdupq_n_f32(0), c31 = vdupq_n_f32(0), c32 = vdupq_n_f32(0), c33 = vdupq_n_f32(0);
+            for (int i = 0; i < D; i += 4) {
+                float32x4_t vk0 = vld1q_f32(k0 + i), vk1 = vld1q_f32(k1 + i);
+                float32x4_t vk2 = vld1q_f32(k2 + i), vk3 = vld1q_f32(k3 + i);
+                float32x4_t vs0 = vld1q_f32(s0 + i);
+                c00 = vfmaq_f32(c00, vs0, vk0); c01 = vfmaq_f32(c01, vs0, vk1);
+                c02 = vfmaq_f32(c02, vs0, vk2); c03 = vfmaq_f32(c03, vs0, vk3);
+                float32x4_t vs1 = vld1q_f32(s1 + i);
+                c10 = vfmaq_f32(c10, vs1, vk0); c11 = vfmaq_f32(c11, vs1, vk1);
+                c12 = vfmaq_f32(c12, vs1, vk2); c13 = vfmaq_f32(c13, vs1, vk3);
+                float32x4_t vs2 = vld1q_f32(s2 + i);
+                c20 = vfmaq_f32(c20, vs2, vk0); c21 = vfmaq_f32(c21, vs2, vk1);
+                c22 = vfmaq_f32(c22, vs2, vk2); c23 = vfmaq_f32(c23, vs2, vk3);
+                float32x4_t vs3 = vld1q_f32(s3 + i);
+                c30 = vfmaq_f32(c30, vs3, vk0); c31 = vfmaq_f32(c31, vs3, vk1);
+                c32 = vfmaq_f32(c32, vs3, vk2); c33 = vfmaq_f32(c33, vs3, vk3);
             }
+            vst1q_f32(o0 + j, vpaddq_f32(vpaddq_f32(c00, c10), vpaddq_f32(c20, c30)));
+            vst1q_f32(o1 + j, vpaddq_f32(vpaddq_f32(c01, c11), vpaddq_f32(c21, c31)));
+            vst1q_f32(o2 + j, vpaddq_f32(vpaddq_f32(c02, c12), vpaddq_f32(c22, c32)));
+            vst1q_f32(o3 + j, vpaddq_f32(vpaddq_f32(c03, c13), vpaddq_f32(c23, c33)));
         }
-        for (; a < n_vecs; ++a) {
-            const float* ka = vecs + (size_t)a * D;
-            for (int j = 0; j < V; j += 4) {
-                float32x4_t c0 = vdupq_n_f32(0), c1 = vdupq_n_f32(0), c2 = vdupq_n_f32(0), c3 = vdupq_n_f32(0);
-                const float* s0 = S_T + (size_t)(j + 0) * D;
-                const float* s1 = S_T + (size_t)(j + 1) * D;
-                const float* s2 = S_T + (size_t)(j + 2) * D;
-                const float* s3 = S_T + (size_t)(j + 3) * D;
-                for (int i = 0; i < D; i += 4) {
-                    float32x4_t vk = vld1q_f32(ka + i);
-                    c0 = vfmaq_f32(c0, vld1q_f32(s0 + i), vk);
-                    c1 = vfmaq_f32(c1, vld1q_f32(s1 + i), vk);
-                    c2 = vfmaq_f32(c2, vld1q_f32(s2 + i), vk);
-                    c3 = vfmaq_f32(c3, vld1q_f32(s3 + i), vk);
-                }
-                vst1q_f32(&out_mat[a][j], vpaddq_f32(vpaddq_f32(c0, c1), vpaddq_f32(c2, c3)));
-            }
-        }
-    };
-    gemm_st_vecs(K_chunk, N, PK);
-    gemm_st_vecs(Q_chunk, C, PQ);
+    }
 
     // Step 2: Strictly-lower-triangular forward solve for D_upd[N][64] (64-wide NEON FMAs in L1!)
     alignas(64) float D_upd[48][64];

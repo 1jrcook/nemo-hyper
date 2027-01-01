@@ -2772,6 +2772,7 @@ public:
                                     for (int t = 0; t < C; ++t) {
                                         const int lm = lm0 + t;
                                         const int m  = r_off + lm;
+                                        const bool save_tok = save_rb && (lm + 1 < r_cnt); // Last token is never replayed on rollback!
                                         const float* q_in = sc.gdp_q.data() + (size_t)m * 3072;
                                         const float* k_in = sc.gdp_k.data() + (size_t)m * 9216;
                                         const float* v_in = sc.gdp_v.data() + (size_t)m * 4608;
@@ -2782,7 +2783,7 @@ public:
                                         float* v0 = v_blk + (size_t)(3 * t + 0) * 64;
                                         float* v1 = v_blk + (size_t)(3 * t + 1) * 64;
                                         float* v2 = v_blk + (size_t)(3 * t + 2) * 64;
-                                        float* spec_cin = save_rb
+                                        float* spec_cin = save_tok
                                             ? (st.spec_conv_in.data() + ((size_t)g_idx * 8 + lm) * 16896)
                                             : nullptr;
 
@@ -2810,7 +2811,7 @@ public:
                                         b_blk[3 * t + 1] = bt1;
                                         b_blk[3 * t + 2] = bt2;
 
-                                        if (save_rb) {
+                                        if (save_tok) {
                                             size_t km_off = ((size_t)g_idx * 8 + lm) * 9216;
                                             size_t vm_off = ((size_t)g_idx * 8 + lm) * 4608;
                                             std::memcpy(st.spec_k.data() + km_off + (0 * 24 + h) * 128, k0, 128 * 4);
