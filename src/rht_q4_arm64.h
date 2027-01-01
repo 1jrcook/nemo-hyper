@@ -135,23 +135,49 @@ static inline void quantize_row_f32_to_q4_soa(const float* __restrict row, int c
     }
 }
 
-// Convert a Q8_SOA row [cols] -> RHT-128 -> GGML Q4_0 SOA (or raw GGML Q4_0 blocks for HTP0!)
+// Fused Block-128 RHT + Q8 activation quantization (512B L1D-hot stack buffer, arbitrary cols % 128 == 0!)
+static inline void rht128_quantize_f32_to_q8(
+    const float* __restrict src, int8_t* __restrict qx, float* __restrict sx, int cols)
+{
+    alignas(64) float tmp[128];
+    for (int c = 0; c < cols; c += 128) {
+        rht128_block_f32(src + c, tmp);
+        quantize_f32_to_q8(tmp, qx + c, sx + (c >> 5), 128);
+    }
+}
+
+// Single-pass fused Clamped-ReLU^2 + Block-128 RHT + Q8 quant (zero writeback to src, 512B L1D!)
+static inline void clamp_relu_sqr_rht128_to_q8(
+    const float* __restrict src, int8_t* __restrict qx, float* __restrict sx, int cols)
+{
+    alignas(64) float tmp[128];
+    for (int c = 0; c < cols; c += 128) {
+        const float* sp = src + c;
+        for (int i = 0; i < 128; i += 4) {
+            vst1q_f32(tmp + i, vclamp_relu_sqr_f32(vld1q_f32(sp + i)));
+        }
+        rht128_block_f32(tmp, tmp);
+        quantize_f32_to_q8(tmp, qx + c, sx + (c >> 5), 128);
+    }
+}
+
+// Convert a Q8_SOA row [cols] (multiple of 128) -> RHT-128 -> GGML Q4_0 SOA
 static inline void convert_q8_row_to_rht128_q4_soa(
     const int8_t* __restrict src_qs, const uint16_t* __restrict src_d, int cols,
     uint8_t* __restrict dst_qs, uint16_t* __restrict dst_d, bool apply_rht128 = true)
 {
-    alignas(64) float tmp[4096];
-    const int nb = cols >> 5;
-    for (int b = 0; b < nb; ++b) {
-        const float sb = fp16_to_f32(src_d[b]);
-        const int8_t* qb = src_qs + (b << 5);
-        float* dp = tmp + (b << 5);
-        for (int j = 0; j < 32; ++j) dp[j] = (float)qb[j] * sb;
+    alignas(64) float tmp[128];
+    for (int c = 0; c < cols; c += 128) {
+        const int b0 = c >> 5;
+        for (int k = 0; k < 4; ++k) {
+            const float sb = fp16_to_f32(src_d[b0 + k]);
+            const int8_t* qb = src_qs + ((b0 + k) << 5);
+            float* dp = tmp + (k << 5);
+            for (int j = 0; j < 32; ++j) dp[j] = (float)qb[j] * sb;
+        }
+        if (apply_rht128) rht128_block_f32(tmp, tmp);
+        quantize_row_f32_to_q4_soa(tmp, 128, dst_qs + (c >> 1), dst_d + b0);
     }
-    if (apply_rht128) {
-        for (int c = 0; c < cols; c += 128) rht128_block_f32(tmp + c, tmp + c);
-    }
-    quantize_row_f32_to_q4_soa(tmp, cols, dst_qs, dst_d);
 }
 
 // ============================================================================
@@ -472,7 +498,7 @@ static inline void matmul_q4_soa_quad(
     }
 }
 
-// General batched Q4_SOA GEMM for any cols <= 4096 (multiple of 32) and M >= 1!
+// General batched Q4_SOA GEMM for any cols <= 12288 (multiple of 32) and M >= 1!
 static inline void matmul_q4_soa(
     ThreadPool& pool,
     const uint8_t* W_qs, const uint16_t* W_d,
@@ -490,18 +516,18 @@ static inline void matmul_q4_soa(
             pool.parallel_for(rows, [&](int r0, int r1, int) {
                 gemv_q4_soa_range(W_qs, W_d, qxm, sxm, om, r0, r1, cols);
             }, 64);
-        } else if (mc == 2 && nb <= 128) {
-            alignas(64) int8x16_t   px2[128 * 4];
-            alignas(64) float32x4_t ps2[128];
-            uint8_t nz[128];
+        } else if (mc == 2 && nb <= 384) {
+            alignas(64) int8x16_t   px2[384 * 4];
+            alignas(64) float32x4_t ps2[384];
+            uint8_t nz[384];
             pack_q8_m2_x(qxm, sxm, qxm + cols, sxm + nb, cols, px2, ps2, nz);
             pool.parallel_for(rows, [&](int r0, int r1, int) {
                 gemm_q4_soa_m2_packed_range(W_qs, W_d, px2, ps2, nz, om, r0, r1, rows, cols);
             }, 64);
-        } else if (nb <= 128) {
-            alignas(64) int8x16_t   px4[128 * 8];
-            alignas(64) float32x4_t ps01[128], ps23[128];
-            uint8_t nz[128];
+        } else if (nb <= 384) {
+            alignas(64) int8x16_t   px4[384 * 8];
+            alignas(64) float32x4_t ps01[384], ps23[384];
+            uint8_t nz[384];
             pack_q8_m34_x(qxm, sxm, mc, cols, px4, ps01, ps23, nz);
             const bool wt3 = (mc == 4);
             pool.parallel_for(rows, [&](int r0, int r1, int) {

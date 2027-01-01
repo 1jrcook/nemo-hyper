@@ -117,6 +117,7 @@ struct NemoBlockWeights {
 
     // Dense MLP
     Q8Mat        ffn_up, ffn_down, ffn_down_col;
+    Q4Mat        ffn_up_q4, ffn_down_q4; // Exp 5e: RHT-128 Q4_SOA for 4 Dense MLPs!
 
     // Shortcut MoE
     const float* hc_moe_read      = nullptr;
@@ -277,6 +278,7 @@ public:
         gpu.shutdown();
         npu.shutdown();
         store.close();
+        if (dense_q4_mem_) { VirtualFree(dense_q4_mem_, 0, MEM_RELEASE); dense_q4_mem_ = nullptr; }
         if (shexp_q4_mem_) { VirtualFree(shexp_q4_mem_, 0, MEM_RELEASE); shexp_q4_mem_ = nullptr; }
         if (gdp_q4_mem_) { VirtualFree(gdp_q4_mem_, 0, MEM_RELEASE); gdp_q4_mem_ = nullptr; }
         if (col_w2_mem_) { VirtualFree(col_w2_mem_, 0, MEM_RELEASE); col_w2_mem_ = nullptr; }
@@ -919,6 +921,72 @@ public:
                     printf("[rht128-q4] Converted %zu Trunk MoE Shared Experts to RHT-128 Q4_SOA in %.1f ms (%.1f MB -> %.1f MB, net +%.1f MB RAM freed!)\n",
                            sh_moe_bids.size(), sh_ms, decomm_got / 1e6, sh_arena / 1e6,
                            (decomm_got > sh_arena ? (decomm_got - sh_arena) : 0) / 1e6);
+                }
+            }
+
+            // 3a-quater. Exp 5e: RHT-128 Q4_SOA on all 4 Dense MLPs (blocks 0, 1, 38, 39: ffn_up [12288x3072]
+            //            + ffn_down [3072x12288], AFTER ablit projection!). Matches HTP0 Q4_0 mode with
+            //            higher-precision RHT-128 -> frees +151 MB RAM (+45 hot experts) & halves dense_ffn!
+            std::vector<uint32_t> dn_bids;
+            for (uint32_t bid = 0; bid < hdr.cfg.n_blocks; ++bid) {
+                const auto& b = blocks[bid];
+                if (b.meta.ffn_type == FFN_DENSE &&
+                    b.ffn_up.qs && b.ffn_down.qs &&
+                    !b.ffn_up.cpu_decommitted && !b.ffn_down.cpu_decommitted &&
+                    b.ffn_up.rows == 12288 && b.ffn_up.cols == 3072 &&
+                    b.ffn_down.rows == 3072 && b.ffn_down.cols == 12288) {
+                    dn_bids.push_back(bid);
+                }
+            }
+            if (!dn_bids.empty()) {
+                auto tdn0 = std::chrono::steady_clock::now();
+                constexpr size_t UP_QS_B = (size_t)12288 * 1536;
+                constexpr size_t UP_D_B  = (size_t)12288 * 96 * 2;
+                constexpr size_t DN_QS_B = (size_t)3072  * 6144;
+                constexpr size_t DN_D_B  = (size_t)3072  * 384 * 2;
+                constexpr size_t DN_STRIDE = ((UP_QS_B + UP_D_B + DN_QS_B + DN_D_B + 4095ULL) & ~4095ULL);
+                const size_t dn_arena = dn_bids.size() * DN_STRIDE;
+                dense_q4_mem_ = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)dn_arena, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (dense_q4_mem_) {
+                    ThreadPool dpool(std::min(16, std::max(1, (int)std::thread::hardware_concurrency() - 2)));
+                    uint64_t decomm_before = reclaimed_bytes;
+                    for (size_t li = 0; li < dn_bids.size(); ++li) {
+                        auto& b = blocks[dn_bids[li]];
+                        uint8_t*  up_qs = dense_q4_mem_ + li * DN_STRIDE;
+                        uint16_t* up_d  = (uint16_t*)(up_qs + UP_QS_B);
+                        uint8_t*  dn_qs = up_qs + UP_QS_B + UP_D_B;
+                        uint16_t* dn_d  = (uint16_t*)(dn_qs + DN_QS_B);
+                        dpool.parallel_for(12288 + 3072, [&](int r0, int r1, int) {
+                            for (int gr = r0; gr < r1; ++gr) {
+                                if (gr < 12288) {
+                                    convert_q8_row_to_rht128_q4_soa(
+                                        b.ffn_up.qs + (size_t)gr * 3072,
+                                        b.ffn_up.d  + (size_t)gr * 96,
+                                        3072, up_qs + (size_t)gr * 1536, up_d + (size_t)gr * 96, true);
+                                } else {
+                                    int lr = gr - 12288;
+                                    convert_q8_row_to_rht128_q4_soa(
+                                        b.ffn_down.qs + (size_t)lr * 12288,
+                                        b.ffn_down.d  + (size_t)lr * 384,
+                                        12288, dn_qs + (size_t)lr * 6144, dn_d + (size_t)lr * 384, true);
+                                }
+                            }
+                        }, 32);
+                        b.ffn_up_q4   = { up_qs, up_d, 12288, 3072,  true };
+                        b.ffn_down_q4 = { dn_qs, dn_d, 3072,  12288, true };
+                        decommit_tier0_q8(b.ffn_up);
+                        decommit_tier0_q8(b.ffn_down);
+                    }
+                    uint64_t decomm_got = reclaimed_bytes - decomm_before;
+                    if (decomm_got >= dn_arena) {
+                        reclaimed_bytes = decomm_before + (decomm_got - dn_arena);
+                    } else {
+                        reclaimed_bytes = decomm_before;
+                    }
+                    double dn_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tdn0).count();
+                    printf("[rht128-q4] Converted %zu Dense MLPs to RHT-128 Q4_SOA in %.1f ms (%.1f MB -> %.1f MB, net +%.1f MB RAM freed!)\n",
+                           dn_bids.size(), dn_ms, decomm_got / 1e6, dn_arena / 1e6,
+                           (decomm_got > dn_arena ? (decomm_got - dn_arena) : 0) / 1e6);
                 }
             }
         }
@@ -3053,6 +3121,29 @@ public:
                 wide_read(b.hc_ffn_read, b.ffn_norm, sc.cur.data());
                 if (b.meta.ffn_type == FFN_DENSE) {
                     auto td0 = prof.enabled ? t_now() : std::chrono::steady_clock::time_point{};
+                    if (b.ffn_up_q4.qs && b.ffn_down_q4.qs) {
+                        for (int m = 0; m < M; ++m) {
+                            rht128_quantize_f32_to_q8(sc.cur.data() + (size_t)m * 3072,
+                                                      sc.qx_3072.data() + (size_t)m * 3072,
+                                                      sc.sx_3072.data() + (size_t)m * 96, 3072);
+                        }
+                        matmul_q4_soa(pool, b.ffn_up_q4.qs, b.ffn_up_q4.d,
+                                      sc.qx_3072.data(), sc.sx_3072.data(), sc.ffn_h.data(), 12288, 3072, M);
+                        if (M > 1) {
+                            pool.parallel_for(M, [&](int m0, int m1, int) {
+                                for (int m = m0; m < m1; ++m) {
+                                    clamp_relu_sqr_rht128_to_q8(sc.ffn_h.data() + (size_t)m * 12288,
+                                                                sc.qx_12288.data() + (size_t)m * 12288,
+                                                                sc.sx_12288.data() + (size_t)m * 384, 12288);
+                                }
+                            }, 1);
+                        } else {
+                            clamp_relu_sqr_rht128_to_q8(sc.ffn_h.data(), sc.qx_12288.data(), sc.sx_12288.data(), 12288);
+                        }
+                        matmul_q4_soa(pool, b.ffn_down_q4.qs, b.ffn_down_q4.d,
+                                      sc.qx_12288.data(), sc.sx_12288.data(), sc.ffn_out.data(), 3072, 12288, M);
+                        if (prof.enabled) prof.dense_ffn_ms += t_ms(td0, t_now());
+                    } else {
                     bool npu_up = (use_npu && M >= npu_sync_min_m && npu.has_weight(b.ffn_up.qs));
                     bool did_up = npu_up && npu.matmul_f32(b.ffn_up.qs, sc.cur.data(), sc.ffn_h.data(), 12288, 3072, M);
                     if (!did_up) {
@@ -3094,6 +3185,7 @@ public:
                         }
                     }
                     if (prof.enabled) prof.dense_ffn_ms += t_ms(td0, t_now());
+                    }
                 } else {
                     // PHASE 2 ASYNC HTP0 OVERLAP:
                     // Offload Shared Expert to HTP0 when Phase B has >= 2 real SSD misses (so HTP0's ~0.75 ms
@@ -3789,6 +3881,26 @@ public:
                     for (int m0 = 0; m0 < M; m0 += SUB_M) {
                         const int mc = std::min(SUB_M, M - m0);
                         wide_read_sub(m0, mc, b.hc_ffn_read, b.ffn_norm, sc.cur.data());
+                        if (b.ffn_up_q4.qs && b.ffn_down_q4.qs) {
+                            pool.parallel_for(mc, [&](int m0i, int m1i, int) {
+                                for (int lm = m0i; lm < m1i; ++lm) {
+                                    rht128_quantize_f32_to_q8(sc.cur.data() + (size_t)lm * 3072,
+                                                              sc.qx_3072.data() + (size_t)lm * 3072,
+                                                              sc.sx_3072.data() + (size_t)lm * 96, 3072);
+                                }
+                            }, 1);
+                            matmul_q4_soa(pool, b.ffn_up_q4.qs, b.ffn_up_q4.d,
+                                          sc.qx_3072.data(), sc.sx_3072.data(), sc.ffn_h.data(), 12288, 3072, mc);
+                            pool.parallel_for(mc, [&](int m0i, int m1i, int) {
+                                for (int lm = m0i; lm < m1i; ++lm) {
+                                    clamp_relu_sqr_rht128_to_q8(sc.ffn_h.data() + (size_t)lm * 12288,
+                                                                sc.qx_12288.data() + (size_t)lm * 12288,
+                                                                sc.sx_12288.data() + (size_t)lm * 384, 12288);
+                                }
+                            }, 1);
+                            matmul_q4_soa(pool, b.ffn_down_q4.qs, b.ffn_down_q4.d,
+                                          sc.qx_12288.data(), sc.sx_12288.data(), sc.ffn_out.data(), 3072, 12288, mc);
+                        } else {
                         bool did_up = (use_npu && mc >= npu_sync_min_m && npu.has_weight(b.ffn_up.qs)) &&
                                       npu.matmul_f32(b.ffn_up.qs, sc.cur.data(), sc.ffn_h.data(), 12288, 3072, mc);
                         if (!did_up) {
@@ -3816,6 +3928,7 @@ public:
                                 }
                                 matmul_q8_soa(pool, b.ffn_down.qs, b.ffn_down.d, sc.qx_12288.data(), sc.sx_12288.data(), sc.ffn_out.data(), 3072, 12288, mc);
                             }
+                        }
                         }
                         wide_write_sub(m0, mc, b.hc_ffn_retain, b.hc_ffn_write, sc.ffn_out.data());
                     }
@@ -4709,6 +4822,7 @@ private:
     uint8_t* col_w2_mem_   = nullptr;
     uint8_t* gdp_q4_mem_   = nullptr;
     uint8_t* shexp_q4_mem_ = nullptr;
+    uint8_t* dense_q4_mem_ = nullptr;
     std::string nch_path_;
     std::unordered_map<const int8_t*, std::pair<uint64_t, uint64_t>> tier0_q8_ranges_;
     mutable std::mutex recommit_mu_;
