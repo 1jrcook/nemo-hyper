@@ -1820,6 +1820,80 @@ static void test_exp2_split_lm_head(ThreadPool& pool) {
            100.0 * (double)head.stat_surv_total / std::max<uint64_t>(1, head.stat_rows_eval));
 }
 
+// ----------------------------------------------------------------------------
+// 18. Exp 3: RHT-128 NEON FWHT Orthogonality & Q4_SOA I8MM Parity (M=1..6)
+// ----------------------------------------------------------------------------
+static void test_exp3_rht128_and_q4_soa(ThreadPool& pool) {
+    printf("\n[18] Exp 3: RHT-128 NEON FWHT Orthogonality & Q4_SOA I8MM Parity (M=1..6)\n");
+    std::mt19937 rng(3033);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // 1. Exact orthogonality: <RHT(w), RHT(x)> == <w, x> across 3072 dims!
+    std::vector<float> w(3072), x(3072), wr(3072), xr(3072);
+    for (int i = 0; i < 3072; ++i) { w[i] = nd(rng); x[i] = nd(rng); }
+    rht128_rows_f32(w.data(), wr.data(), 1, 3072);
+    rht128_rows_f32(x.data(), xr.data(), 1, 3072);
+    double d_orig = 0, d_rot = 0, nw = 0, nwr = 0;
+    for (int i = 0; i < 3072; ++i) {
+        d_orig += (double)w[i] * x[i];
+        d_rot  += (double)wr[i] * xr[i];
+        nw     += (double)w[i] * w[i];
+        nwr    += (double)wr[i] * wr[i];
+    }
+    double dot_err = std::fabs(d_orig - d_rot);
+    double norm_err = std::fabs(nw - nwr) / nw;
+    printf("    NEON RHT-128 orthogonality: dot_err=%.2e norm_rel_err=%.2e\n", dot_err, norm_err);
+    check(dot_err < 1e-3 && norm_err < 1e-5, "Exp3 NEON FWHT-128 exact orthogonality (R^T R = I)");
+
+    // 2. Q4_SOA packed I8MM (M=2, 3, 4) vs M=1 gemv_q4_soa_range exact match + RHT Q4 vs Q8 cosine!
+    constexpr int R = 256, C = 3072, NB = C / 32;
+    std::vector<int8_t>   q8_qs((size_t)R * C);
+    std::vector<uint16_t> q8_d((size_t)R * NB);
+    std::vector<uint8_t>  q4_qs((size_t)R * (C / 2));
+    std::vector<uint16_t> q4_d((size_t)R * NB);
+    for (int r = 0; r < R; ++r) {
+        for (int b = 0; b < NB; ++b) {
+            q8_d[(size_t)r * NB + b] = f32_to_fp16(0.01f + 0.003f * (float)((r + b) % 4));
+            for (int j = 0; j < 32; ++j) q8_qs[(size_t)r * C + b * 32 + j] = (int8_t)std::clamp((int)(nd(rng) * 35.0f), -127, 127);
+        }
+        convert_q8_row_to_rht128_q4_soa(q8_qs.data() + (size_t)r * C, q8_d.data() + (size_t)r * NB, C,
+                                        q4_qs.data() + (size_t)r * (C / 2), q4_d.data() + (size_t)r * NB, true);
+    }
+
+    std::vector<float> Xf(4 * C), Xr(4 * C);
+    for (float& v : Xf) v = nd(rng);
+    rht128_rows_f32(Xf.data(), Xr.data(), 4, C);
+    std::vector<int8_t> qx_orig(4 * C), qx_rot(4 * C);
+    std::vector<float>  sx_orig(4 * NB), sx_rot(4 * NB);
+    for (int m = 0; m < 4; ++m) {
+        quantize_f32_to_q8(Xf.data() + m * C, qx_orig.data() + m * C, sx_orig.data() + m * NB, C);
+        quantize_f32_to_q8(Xr.data() + m * C, qx_rot.data()  + m * C, sx_rot.data()  + m * NB, C);
+    }
+    std::vector<float> y_q8(4 * R), y_q4_m1(4 * R), y_q4_m2(2 * R), y_q4_m3(3 * R), y_q4_m4(4 * R);
+    for (int m = 0; m < 4; ++m) {
+        gemv_q8_soa_range(q8_qs.data(), q8_d.data(), qx_orig.data() + m * C, sx_orig.data() + m * NB, y_q8.data() + m * R, 0, R, C);
+        gemv_q4_soa_range(q4_qs.data(), q4_d.data(), qx_rot.data()  + m * C, sx_rot.data()  + m * NB, y_q4_m1.data() + m * R, 0, R, C);
+    }
+    alignas(64) int8x16_t px2[NB * 4]; alignas(64) float32x4_t ps2[NB]; uint8_t nz[NB];
+    pack_q8_m2_x(qx_rot.data(), sx_rot.data(), qx_rot.data() + C, sx_rot.data() + NB, C, px2, ps2, nz);
+    gemm_q4_soa_m2_packed_range(q4_qs.data(), q4_d.data(), px2, ps2, nz, y_q4_m2.data(), 0, R, R, C);
+    alignas(64) int8x16_t px4[NB * 8]; alignas(64) float32x4_t ps01[NB], ps23[NB];
+    pack_q8_m34_x(qx_rot.data(), sx_rot.data(), 3, C, px4, ps01, ps23, nz);
+    gemm_q4_soa_m34_packed_range(q4_qs.data(), q4_d.data(), px4, ps01, ps23, nz, y_q4_m3.data(), 0, R, R, C, false);
+    pack_q8_m34_x(qx_rot.data(), sx_rot.data(), 4, C, px4, ps01, ps23, nz);
+    gemm_q4_soa_m34_packed_range(q4_qs.data(), q4_d.data(), px4, ps01, ps23, nz, y_q4_m4.data(), 0, R, R, C, true);
+
+    float e2 = 0, e3 = 0, e4 = 0;
+    for (int i = 0; i < 2 * R; ++i) e2 = std::max(e2, std::fabs(y_q4_m1[i] - y_q4_m2[i]));
+    for (int i = 0; i < 3 * R; ++i) e3 = std::max(e3, std::fabs(y_q4_m1[i] - y_q4_m3[i]));
+    for (int i = 0; i < 4 * R; ++i) e4 = std::max(e4, std::fabs(y_q4_m1[i] - y_q4_m4[i]));
+    double cos_q4_q8 = cosine_sim(y_q8.data(), y_q4_m1.data(), 4 * R);
+    printf("    Q4_SOA I8MM max_err: M=2 %.2e | M=3 %.2e | M=4 %.2e | RHT128-Q4 vs Q8 cos=%.6f\n", e2, e3, e4, cos_q4_q8);
+    check(e2 < 1e-3f && e3 < 1e-3f && e4 < 1e-3f, "Exp3 Q4_SOA packed I8MM exact match (M=2,3,4 vs M=1)");
+    check(cos_q4_q8 > 0.994, "Exp3 RHT-128 Q4_SOA vs Q8_SOA output cosine > 0.994");
+    (void)pool;
+}
+
 int main() {
     printf("=== nemo-hyper v4.0 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
@@ -1842,6 +1916,7 @@ int main() {
     test_v38_18gb_breakthroughs();
     test_v40_kernels();
     test_exp2_split_lm_head(pool);
+    test_exp3_rht128_and_q4_soa(pool);
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

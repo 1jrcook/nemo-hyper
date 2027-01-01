@@ -15,6 +15,7 @@
 #include <mutex>
 #include <condition_variable>
 #include "kernels_arm64.h"
+#include "rht_q4_arm64.h"
 
 // ============================================================================
 // Direct C++20 Qualcomm Hexagon HTP0 NPU Accelerator (Zero Python, Secure Boot Safe)
@@ -259,6 +260,36 @@ public:
         return true;
     }
 
+    // Vertically fuse 2..4 Q8_SOA matrices into ONE single HTP0 native Q4_0 tensor (18 B / 32 weights,
+    // 1.89x denser than Q8_0!) with optional Block-128 RHT rotation (rht128=true)!
+    bool queue_q4_0_fused(const Q8Part* parts, int n_parts, int cols, bool rht128 = false,
+                          uint64_t max_dense_bytes = 3080ULL * 1000 * 1000) {
+        if (!ready || !parts || n_parts < 2 || n_parts > 4 || !parts[0].qs) return false;
+        if (!supports_q4_0) return queue_q8_soa_fused(parts, n_parts, cols, max_dense_bytes);
+        int total_rows = 0;
+        for (int p = 0; p < n_parts; ++p) {
+            if (!parts[p].qs || !parts[p].d || parts[p].rows <= 0) return false;
+            total_rows += parts[p].rows;
+        }
+        const int nb = cols >> 5;
+        const size_t nbytes = (size_t)total_rows * nb * 18;
+        if (pending_bytes_ + nbytes > max_dense_bytes) return false;
+        PendingDense pd{};
+        pd.qs = parts[0].qs; pd.d = parts[0].d;
+        pd.rows = total_rows; pd.cols = cols;
+        pd.nbytes = nbytes; pd.ggml_type = 2 /*GGML_TYPE_Q4_0*/;
+        pd.n_parts = n_parts;
+        pd.rht128 = rht128 && ((cols & 127) == 0);
+        for (int p = 0; p < n_parts; ++p) pd.parts[p] = parts[p];
+        pending_dense_.push_back(pd);
+        pending_bytes_ += nbytes;
+        return true;
+    }
+
+    bool is_rht128(const int8_t* qs) const {
+        return qs && rht128_keys_.count(qs) > 0;
+    }
+
     // Queue a dense Q8_SOA matrix re-packed on the fly to native Hexagon Q4_0 (18 B / 32 weights = 1.89x denser!).
     // Used for the 28 Shared Experts + 4 Dense MLPs so 100% of the trunk fits in 1 single HTP0 VMEM buffer!
     bool queue_q4_0_from_q8_soa(const int8_t* qs, const uint16_t* d, int rows, int cols,
@@ -328,6 +359,7 @@ public:
         }
 
         int n_q8 = 0, n_q4 = 0;
+        const int n_pack_thr = std::min(16, std::max(1, (int)std::thread::hardware_concurrency() - 2));
         for (size_t i = 0; i < pending_dense_.size(); ++i) {
             const auto& pd = pending_dense_[i];
             const int nb = pd.cols >> 5;
@@ -350,37 +382,91 @@ public:
                     }
                 }
             } else {
-                // Exact GGML block_q4_0 packing: 2B fp16 scale d + 16B nibbles (lo = j, hi = j+16)
+                // Exact GGML block_q4_0 packing (supports 1..4 fused parts + optional Block-128 RHT!)
+                // Parallelized across Oryon cores for <50 ms total load-time packing!
                 n_q4++;
-                for (int r = 0; r < pd.rows; ++r) {
-                    const int8_t*   rq = pd.qs + (int64_t)r * pd.cols;
-                    const uint16_t* rd = pd.d  + (int64_t)r * nb;
-                    uint8_t* dr = dst + (size_t)r * nb * 18;
-                    for (int b = 0; b < nb; ++b) {
-                        const float sb = fp16_to_f32_htp(rd[b]);
-                        const int8_t* qb = rq + b * 32;
-                        float amax = 0.0f, vmax = 0.0f;
-                        for (int j = 0; j < 32; ++j) {
-                            float v = (float)qb[j] * sb;
-                            float av = v < 0 ? -v : v;
-                            if (av > amax) { amax = av; vmax = v; }
-                        }
-                        const float d4 = vmax / -8.0f;
-                        const float id4 = (d4 != 0.0f) ? (1.0f / d4) : 0.0f;
-                        uint16_t d4_h = f32_to_fp16_htp(d4);
-                        uint8_t* blk = dr + b * 18;
-                        std::memcpy(blk, &d4_h, 2);
-                        for (int j = 0; j < 16; ++j) {
-                            float v0 = (float)qb[j]      * sb;
-                            float v1 = (float)qb[j + 16] * sb;
-                            int xi0 = (int)(v0 * id4 + 8.5f);
-                            int xi1 = (int)(v1 * id4 + 8.5f);
-                            xi0 = xi0 < 0 ? 0 : (xi0 > 15 ? 15 : xi0);
-                            xi1 = xi1 < 0 ? 0 : (xi1 > 15 ? 15 : xi1);
-                            blk[2 + j] = (uint8_t)(xi0 | (xi1 << 4));
+                const int np = std::max(1, pd.n_parts);
+                int part_row0[5] = {};
+                for (int p = 0; p < np; ++p) part_row0[p + 1] = part_row0[p] + pd.parts[p].rows;
+                auto pack_rows = [&](int r_beg, int r_end) {
+                    alignas(64) float row_f[4096];
+                    for (int gr = r_beg; gr < r_end; ++gr) {
+                        int pi = 0;
+                        while (pi + 1 < np && gr >= part_row0[pi + 1]) ++pi;
+                        const Q8Part& pt = pd.parts[pi];
+                        const int lr = gr - part_row0[pi];
+                        const int8_t*   rq = pt.qs + (int64_t)lr * pd.cols;
+                        const uint16_t* rd = pt.d  + (int64_t)lr * nb;
+                        uint8_t* dr = dst + (size_t)gr * nb * 18;
+                        if (pd.rht128 && pd.cols <= 4096) {
+                            for (int b = 0; b < nb; ++b) {
+                                const float sb = fp16_to_f32_htp(rd[b]);
+                                const int8_t* qb = rq + b * 32;
+                                float* fp = row_f + b * 32;
+                                for (int j = 0; j < 32; ++j) fp[j] = (float)qb[j] * sb;
+                            }
+                            for (int c = 0; c < pd.cols; c += 128) rht128_block_f32(row_f + c, row_f + c);
+                            for (int b = 0; b < nb; ++b) {
+                                const float* bp = row_f + b * 32;
+                                float amax = 0.0f, vmax = 0.0f;
+                                for (int j = 0; j < 32; ++j) {
+                                    float av = bp[j] < 0 ? -bp[j] : bp[j];
+                                    if (av > amax) { amax = av; vmax = bp[j]; }
+                                }
+                                const float d4 = vmax / -8.0f;
+                                const float id4 = (d4 != 0.0f) ? (1.0f / d4) : 0.0f;
+                                uint16_t d4_h = f32_to_fp16_htp(d4);
+                                uint8_t* blk = dr + b * 18;
+                                std::memcpy(blk, &d4_h, 2);
+                                for (int j = 0; j < 16; ++j) {
+                                    int xi0 = (int)(bp[j]      * id4 + 8.5f);
+                                    int xi1 = (int)(bp[j + 16] * id4 + 8.5f);
+                                    xi0 = xi0 < 0 ? 0 : (xi0 > 15 ? 15 : xi0);
+                                    xi1 = xi1 < 0 ? 0 : (xi1 > 15 ? 15 : xi1);
+                                    blk[2 + j] = (uint8_t)(xi0 | (xi1 << 4));
+                                }
+                            }
+                        } else {
+                            for (int b = 0; b < nb; ++b) {
+                                const float sb = fp16_to_f32_htp(rd[b]);
+                                const int8_t* qb = rq + b * 32;
+                                float amax = 0.0f, vmax = 0.0f;
+                                for (int j = 0; j < 32; ++j) {
+                                    float v = (float)qb[j] * sb;
+                                    float av = v < 0 ? -v : v;
+                                    if (av > amax) { amax = av; vmax = v; }
+                                }
+                                const float d4 = vmax / -8.0f;
+                                const float id4 = (d4 != 0.0f) ? (1.0f / d4) : 0.0f;
+                                uint16_t d4_h = f32_to_fp16_htp(d4);
+                                uint8_t* blk = dr + b * 18;
+                                std::memcpy(blk, &d4_h, 2);
+                                for (int j = 0; j < 16; ++j) {
+                                    float v0 = (float)qb[j]      * sb;
+                                    float v1 = (float)qb[j + 16] * sb;
+                                    int xi0 = (int)(v0 * id4 + 8.5f);
+                                    int xi1 = (int)(v1 * id4 + 8.5f);
+                                    xi0 = xi0 < 0 ? 0 : (xi0 > 15 ? 15 : xi0);
+                                    xi1 = xi1 < 0 ? 0 : (xi1 > 15 ? 15 : xi1);
+                                    blk[2 + j] = (uint8_t)(xi0 | (xi1 << 4));
+                                }
+                            }
                         }
                     }
+                };
+                if (n_pack_thr > 1 && pd.rows >= 1024) {
+                    std::vector<std::thread> ths;
+                    ths.reserve((size_t)n_pack_thr);
+                    for (int t = 0; t < n_pack_thr; ++t) {
+                        int rb = (int)((int64_t)pd.rows * t / n_pack_thr);
+                        int re = (int)((int64_t)pd.rows * (t + 1) / n_pack_thr);
+                        ths.emplace_back(pack_rows, rb, re);
+                    }
+                    for (auto& th : ths) th.join();
+                } else {
+                    pack_rows(0, pd.rows);
                 }
+                if (pd.rht128) rht128_keys_.insert(pd.qs);
             }
             fn_t_set_(dense_list_[i].W, tmp_q8_.data(), 0, pd.nbytes);
             dense_weights_[pd.qs] = dense_list_[i];
@@ -959,6 +1045,7 @@ private:
         size_t nbytes = 0;
         int ggml_type = 8;
         int n_parts = 1;
+        bool rht128 = false;
         Q8Part parts[4]{};
     };
     struct DenseWeight  { const int8_t* qs_key; ggml_tensor_t W; int rows, cols; };
@@ -1146,6 +1233,7 @@ private:
     std::unordered_set<const int8_t*> fused_quad_keys_;
     std::unordered_set<const int8_t*> fused_qkv_keys_;
     std::unordered_set<const int8_t*> split_v_keys_;
+    std::unordered_set<const int8_t*> rht128_keys_;
     std::vector<float>         pad_x_;
     std::vector<float>         fused_y_;
     std::unordered_map<const int8_t*, DenseWeight> dense_weights_;

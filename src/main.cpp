@@ -234,10 +234,16 @@ int main(int argc, char** argv) {
                 return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
             };
             double cpu_quad = bench([&]() {
-                matmul_q8_soa(*eng.pool, bgdp.attn_q.qs, bgdp.attn_q.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_q.data(), 3072, 3072, M);
-                matmul_q8_soa(*eng.pool, bgdp.attn_k.qs, bgdp.attn_k.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_k.data(), 9216, 3072, M);
-                matmul_q8_soa(*eng.pool, bgdp.attn_v.qs, bgdp.attn_v.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_v.data(), 4608, 3072, M);
-                matmul_q8_soa(*eng.pool, bgdp.attn_gate.qs, bgdp.attn_gate.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_gate.data(), 1536, 3072, M);
+                if (bgdp.gdp_q4_wqkvg.qs) {
+                    matmul_q4_soa_quad(*eng.pool, bgdp.gdp_q4_wqkvg.qs, bgdp.gdp_q4_wqkvg.d,
+                                       sc.qx_3072.data(), sc.sx_3072.data(),
+                                       sc.gdp_q.data(), sc.gdp_k.data(), sc.gdp_v.data(), sc.gdp_gate.data(), M);
+                } else {
+                    matmul_q8_soa(*eng.pool, bgdp.attn_q.qs, bgdp.attn_q.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_q.data(), 3072, 3072, M);
+                    matmul_q8_soa(*eng.pool, bgdp.attn_k.qs, bgdp.attn_k.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_k.data(), 9216, 3072, M);
+                    matmul_q8_soa(*eng.pool, bgdp.attn_v.qs, bgdp.attn_v.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_v.data(), 4608, 3072, M);
+                    matmul_q8_soa(*eng.pool, bgdp.attn_gate.qs, bgdp.attn_gate.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.gdp_gate.data(), 1536, 3072, M);
+                }
             });
             const auto& ngdp = eng.model.npu.has_weight(bgdp.attn_q.qs) ? bgdp : bmoe;
             double npu_quad = (eng.model.use_npu && eng.model.npu.has_weight(ngdp.attn_q.qs)) ? bench([&]() {
