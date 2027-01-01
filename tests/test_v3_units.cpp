@@ -1860,17 +1860,17 @@ static void test_exp3_rht128_and_q4_soa(ThreadPool& pool) {
                                         q4_qs.data() + (size_t)r * (C / 2), q4_d.data() + (size_t)r * NB, true);
     }
 
-    std::vector<float> Xf(4 * C), Xr(4 * C);
+    std::vector<float> Xf(8 * C), Xr(8 * C);
     for (float& v : Xf) v = nd(rng);
-    rht128_rows_f32(Xf.data(), Xr.data(), 4, C);
-    std::vector<int8_t> qx_orig(4 * C), qx_rot(4 * C);
-    std::vector<float>  sx_orig(4 * NB), sx_rot(4 * NB);
-    for (int m = 0; m < 4; ++m) {
+    rht128_rows_f32(Xf.data(), Xr.data(), 8, C);
+    std::vector<int8_t> qx_orig(8 * C), qx_rot(8 * C);
+    std::vector<float>  sx_orig(8 * NB), sx_rot(8 * NB);
+    for (int m = 0; m < 8; ++m) {
         quantize_f32_to_q8(Xf.data() + m * C, qx_orig.data() + m * C, sx_orig.data() + m * NB, C);
         quantize_f32_to_q8(Xr.data() + m * C, qx_rot.data()  + m * C, sx_rot.data()  + m * NB, C);
     }
-    std::vector<float> y_q8(4 * R), y_q4_m1(4 * R), y_q4_m2(2 * R), y_q4_m3(3 * R), y_q4_m4(4 * R);
-    for (int m = 0; m < 4; ++m) {
+    std::vector<float> y_q8(8 * R), y_q4_m1(8 * R), y_q4_m2(2 * R), y_q4_m3(3 * R), y_q4_m4(4 * R), y_q4_m8(8 * R);
+    for (int m = 0; m < 8; ++m) {
         gemv_q8_soa_range(q8_qs.data(), q8_d.data(), qx_orig.data() + m * C, sx_orig.data() + m * NB, y_q8.data() + m * R, 0, R, C);
         gemv_q4_soa_range(q4_qs.data(), q4_d.data(), qx_rot.data()  + m * C, sx_rot.data()  + m * NB, y_q4_m1.data() + m * R, 0, R, C);
     }
@@ -1882,16 +1882,17 @@ static void test_exp3_rht128_and_q4_soa(ThreadPool& pool) {
     gemm_q4_soa_m34_packed_range(q4_qs.data(), q4_d.data(), px4, ps01, ps23, nz, y_q4_m3.data(), 0, R, R, C, false);
     pack_q8_m34_x(qx_rot.data(), sx_rot.data(), 4, C, px4, ps01, ps23, nz);
     gemm_q4_soa_m34_packed_range(q4_qs.data(), q4_d.data(), px4, ps01, ps23, nz, y_q4_m4.data(), 0, R, R, C, true);
+    matmul_q4_soa(pool, q4_qs.data(), q4_d.data(), qx_rot.data(), sx_rot.data(), y_q4_m8.data(), R, C, 8);
 
-    float e2 = 0, e3 = 0, e4 = 0;
+    float e2 = 0, e3 = 0, e4 = 0, e8 = 0;
     for (int i = 0; i < 2 * R; ++i) e2 = std::max(e2, std::fabs(y_q4_m1[i] - y_q4_m2[i]));
     for (int i = 0; i < 3 * R; ++i) e3 = std::max(e3, std::fabs(y_q4_m1[i] - y_q4_m3[i]));
     for (int i = 0; i < 4 * R; ++i) e4 = std::max(e4, std::fabs(y_q4_m1[i] - y_q4_m4[i]));
-    double cos_q4_q8 = cosine_sim(y_q8.data(), y_q4_m1.data(), 4 * R);
-    printf("    Q4_SOA I8MM max_err: M=2 %.2e | M=3 %.2e | M=4 %.2e | RHT128-Q4 vs Q8 cos=%.6f\n", e2, e3, e4, cos_q4_q8);
-    check(e2 < 1e-3f && e3 < 1e-3f && e4 < 1e-3f, "Exp3 Q4_SOA packed I8MM exact match (M=2,3,4 vs M=1)");
+    for (int i = 0; i < 8 * R; ++i) e8 = std::max(e8, std::fabs(y_q4_m1[i] - y_q4_m8[i]));
+    double cos_q4_q8 = cosine_sim(y_q8.data(), y_q4_m1.data(), 8 * R);
+    printf("    Q4_SOA I8MM max_err: M=2 %.2e | M=3 %.2e | M=4 %.2e | M=8 %.2e | RHT128-Q4 vs Q8 cos=%.6f\n", e2, e3, e4, e8, cos_q4_q8);
+    check(e2 < 1e-3f && e3 < 1e-3f && e4 < 1e-3f && e8 < 1e-3f, "Exp3 Q4_SOA packed I8MM exact match (M=2,3,4,8 vs M=1)");
     check(cos_q4_q8 > 0.994, "Exp3 RHT-128 Q4_SOA vs Q8_SOA output cosine > 0.994");
-    (void)pool;
 }
 
 int main() {

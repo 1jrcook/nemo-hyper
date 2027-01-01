@@ -447,7 +447,106 @@ static inline void gemm_q4_soa_m34_packed_range(
     }
 }
 
-// General batched Q4_SOA GEMM for any M >= 1 (chunks of 4 packed I8MM -> fast for M=1..128 prefill!)
+// 4-row x 8-token Packed I8MM Q4_SOA GEMM for prefill (M >= 8):
+// Unpacks Q4 nibbles ONCE across 8 tokens -> halves weight DRAM reads, nibble unpacks, & thread barriers!
+static inline void gemm_q4_soa_m8_packed_range(
+    const uint8_t*     __restrict W_qs,
+    const uint16_t*    __restrict W_d,
+    const int8x16_t*   __restrict px0, // tokens 0..3 [nb * 8]
+    const float32x4_t* __restrict ps01,
+    const float32x4_t* __restrict ps23,
+    const int8x16_t*   __restrict px1, // tokens 4..7 [nb * 8]
+    const float32x4_t* __restrict ps45,
+    const float32x4_t* __restrict ps67,
+    const uint8_t*     __restrict nz,
+    float*             __restrict out_batch,
+    int r0, int r1, int rows_stride, int cols)
+{
+    const int nb = cols >> 5;
+    const int half_cols = cols >> 1;
+    const int8x16_t  lut = vld1q_s8(rht_detail::kQ4Lut);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    float* ob0 = out_batch + (int64_t)0 * rows_stride;
+    float* ob1 = out_batch + (int64_t)1 * rows_stride;
+    float* ob2 = out_batch + (int64_t)2 * rows_stride;
+    float* ob3 = out_batch + (int64_t)3 * rows_stride;
+    float* ob4 = out_batch + (int64_t)4 * rows_stride;
+    float* ob5 = out_batch + (int64_t)5 * rows_stride;
+    float* ob6 = out_batch + (int64_t)6 * rows_stride;
+    float* ob7 = out_batch + (int64_t)7 * rows_stride;
+
+    int r = r0;
+    for (; r + 3 < r1; r += 4) {
+        const uint8_t*  w0 = W_qs + (int64_t)(r + 0) * half_cols, *w1 = W_qs + (int64_t)(r + 1) * half_cols;
+        const uint8_t*  w2 = W_qs + (int64_t)(r + 2) * half_cols, *w3 = W_qs + (int64_t)(r + 3) * half_cols;
+        const uint16_t* d0 = W_d  + (int64_t)(r + 0) * nb,        *d1 = W_d  + (int64_t)(r + 1) * nb;
+        const uint16_t* d2 = W_d  + (int64_t)(r + 2) * nb,        *d3 = W_d  + (int64_t)(r + 3) * nb;
+
+        float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+        float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+
+        for (int b = 0; b + 3 < nb; b += 4) {
+            if ((nz[b] | nz[b + 1] | nz[b + 2] | nz[b + 3]) == 0) continue;
+            float32x4_t wd0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(d0 + b)));
+            float32x4_t wd1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(d1 + b)));
+            float32x4_t wd2 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(d2 + b)));
+            float32x4_t wd3 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(d3 + b)));
+
+            #define DO_Q4_M8(KL) do { \
+                const int bb = b + (KL), woff = bb << 4; \
+                const int8x16_t* xk0 = px0 + bb * 8; \
+                const int8x16_t* xk1 = px1 + bb * 8; \
+                float32x4_t vs01q = ps01[bb], vs23q = ps23[bb], vs45q = ps45[bb], vs67q = ps67[bb]; \
+                uint8x16_t r0u = vld1q_u8(w0 + woff), r1u = vld1q_u8(w1 + woff); \
+                int8x16_t w0a = vqtbl1q_s8(lut, vandq_u8(r0u, m0f)), w0b = vqtbl1q_s8(lut, vshrq_n_u8(r0u, 4)); \
+                int8x16_t w1a = vqtbl1q_s8(lut, vandq_u8(r1u, m0f)), w1b = vqtbl1q_s8(lut, vshrq_n_u8(r1u, 4)); \
+                int8x16_t mw0 = vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0a), vreinterpretq_s64_s8(w1a))); \
+                int8x16_t mw1 = vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0a), vreinterpretq_s64_s8(w1a))); \
+                int8x16_t mw2 = vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0b), vreinterpretq_s64_s8(w1b))); \
+                int8x16_t mw3 = vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0b), vreinterpretq_s64_s8(w1b))); \
+                float32x4_t vf01 = vcombine_f32(vdup_n_f32(vgetq_lane_f32(wd0, (KL))), vdup_n_f32(vgetq_lane_f32(wd1, (KL)))); \
+                int32x4_t dp00 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), mw0, xk0[0]), mw1, xk0[1]), mw2, xk0[2]), mw3, xk0[3]); \
+                int32x4_t dp01 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), mw0, xk0[4]), mw1, xk0[5]), mw2, xk0[6]), mw3, xk0[7]); \
+                int32x4_t dp02 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), mw0, xk1[0]), mw1, xk1[1]), mw2, xk1[2]), mw3, xk1[3]); \
+                int32x4_t dp03 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), mw0, xk1[4]), mw1, xk1[5]), mw2, xk1[6]), mw3, xk1[7]); \
+                c00 = vfmaq_f32(c00, vcvtq_f32_s32(dp00), vmulq_f32(vf01, vs01q)); \
+                c01 = vfmaq_f32(c01, vcvtq_f32_s32(dp01), vmulq_f32(vf01, vs23q)); \
+                c02 = vfmaq_f32(c02, vcvtq_f32_s32(dp02), vmulq_f32(vf01, vs45q)); \
+                c03 = vfmaq_f32(c03, vcvtq_f32_s32(dp03), vmulq_f32(vf01, vs67q)); \
+                uint8x16_t r2u = vld1q_u8(w2 + woff), r3u = vld1q_u8(w3 + woff); \
+                int8x16_t w2a = vqtbl1q_s8(lut, vandq_u8(r2u, m0f)), w2b = vqtbl1q_s8(lut, vshrq_n_u8(r2u, 4)); \
+                int8x16_t w3a = vqtbl1q_s8(lut, vandq_u8(r3u, m0f)), w3b = vqtbl1q_s8(lut, vshrq_n_u8(r3u, 4)); \
+                mw0 = vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w2a), vreinterpretq_s64_s8(w3a))); \
+                mw1 = vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w2a), vreinterpretq_s64_s8(w3a))); \
+                mw2 = vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w2b), vreinterpretq_s64_s8(w3b))); \
+                mw3 = vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w2b), vreinterpretq_s64_s8(w3b))); \
+                float32x4_t vf23 = vcombine_f32(vdup_n_f32(vgetq_lane_f32(wd2, (KL))), vdup_n_f32(vgetq_lane_f32(wd3, (KL)))); \
+                int32x4_t dp10 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), mw0, xk0[0]), mw1, xk0[1]), mw2, xk0[2]), mw3, xk0[3]); \
+                int32x4_t dp11 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), mw0, xk0[4]), mw1, xk0[5]), mw2, xk0[6]), mw3, xk0[7]); \
+                int32x4_t dp12 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), mw0, xk1[0]), mw1, xk1[1]), mw2, xk1[2]), mw3, xk1[3]); \
+                int32x4_t dp13 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), mw0, xk1[4]), mw1, xk1[5]), mw2, xk1[6]), mw3, xk1[7]); \
+                c10 = vfmaq_f32(c10, vcvtq_f32_s32(dp10), vmulq_f32(vf23, vs01q)); \
+                c11 = vfmaq_f32(c11, vcvtq_f32_s32(dp11), vmulq_f32(vf23, vs23q)); \
+                c12 = vfmaq_f32(c12, vcvtq_f32_s32(dp12), vmulq_f32(vf23, vs45q)); \
+                c13 = vfmaq_f32(c13, vcvtq_f32_s32(dp13), vmulq_f32(vf23, vs67q)); \
+            } while (0)
+            DO_Q4_M8(0); DO_Q4_M8(1); DO_Q4_M8(2); DO_Q4_M8(3);
+            #undef DO_Q4_M8
+        }
+        float32x4x2_t z01 = vuzpq_f32(c00, c10), z23 = vuzpq_f32(c01, c11);
+        float32x4x2_t z45 = vuzpq_f32(c02, c12), z67 = vuzpq_f32(c03, c13);
+        vst1q_f32(ob0 + r, z01.val[0]); vst1q_f32(ob1 + r, z01.val[1]);
+        vst1q_f32(ob2 + r, z23.val[0]); vst1q_f32(ob3 + r, z23.val[1]);
+        vst1q_f32(ob4 + r, z45.val[0]); vst1q_f32(ob5 + r, z45.val[1]);
+        vst1q_f32(ob6 + r, z67.val[0]); vst1q_f32(ob7 + r, z67.val[1]);
+    }
+    if (r < r1) {
+        gemm_q4_soa_m34_packed_range(W_qs, W_d, px0, ps01, ps23, nz, out_batch, r, r1, rows_stride, cols, true);
+        gemm_q4_soa_m34_packed_range(W_qs, W_d, px1, ps45, ps67, nz, out_batch + (int64_t)4 * rows_stride, r, r1, rows_stride, cols, true);
+    }
+}
+
+// General batched Q4_SOA GEMM for any M >= 1 (chunks of 8 for prefill, 1..4 for decode!)
 static inline void matmul_q4_soa_quad(
     ThreadPool& pool,
     const uint8_t* W_qs, const uint16_t* W_d, // fused [18432, 3072] = Q[3072] | K[9216] | V[4608] | Gate[1536]
@@ -465,14 +564,35 @@ static inline void matmul_q4_soa_quad(
     const uint8_t*  g_qs = W_qs + (size_t)16896 * 1536;
     const uint16_t* g_d  = W_d  + (size_t)16896 * NB;
 
-    for (int m0 = 0; m0 < M; m0 += 4) {
-        const int mc = std::min(4, M - m0);
+    for (int m0 = 0; m0 < M; ) {
+        const int rem = M - m0;
         const int8_t* qxm = qx + (size_t)m0 * C;
         const float*  sxm = sx + (size_t)m0 * NB;
         float* oq = out_q + (size_t)m0 * 3072;
         float* ok = out_k + (size_t)m0 * 9216;
         float* ov = out_v + (size_t)m0 * 4608;
         float* og = out_g + (size_t)m0 * 1536;
+
+        if (rem >= 8) {
+            alignas(64) int8x16_t   px0[NB * 8], px1[NB * 8];
+            alignas(64) float32x4_t ps01[NB], ps23[NB], ps45[NB], ps67[NB];
+            uint8_t nz0[NB], nz1[NB], nz[NB];
+            pack_q8_m34_x(qxm,         sxm,          4, C, px0, ps01, ps23, nz0);
+            pack_q8_m34_x(qxm + 4 * C, sxm + 4 * NB, 4, C, px1, ps45, ps67, nz1);
+            for (int b = 0; b < NB; ++b) nz[b] = nz0[b] | nz1[b];
+            auto run8 = [&](const uint8_t* wq, const uint16_t* wd, float* ob, int rows, int r0, int r1) {
+                gemm_q4_soa_m8_packed_range(wq, wd, px0, ps01, ps23, px1, ps45, ps67, nz, ob, r0, r1, rows, C);
+            };
+            pool.parallel_for(18432, [&](int r0, int r1, int) {
+                if (r0 < 3072)                  run8(q_qs, q_d, oq, 3072, r0, std::min(r1, 3072));
+                if (r1 > 3072  && r0 < 12288)   run8(k_qs, k_d, ok, 9216, std::max(r0, 3072)  - 3072,  std::min(r1, 12288) - 3072);
+                if (r1 > 12288 && r0 < 16896)   run8(v_qs, v_d, ov, 4608, std::max(r0, 12288) - 12288, std::min(r1, 16896) - 12288);
+                if (r1 > 16896)                 run8(g_qs, g_d, og, 1536, std::max(r0, 16896) - 16896, r1 - 16896);
+            }, 64);
+            m0 += 8;
+            continue;
+        }
+        const int mc = std::min(4, rem);
 
         alignas(64) int8x16_t   px2[NB * 4];
         alignas(64) float32x4_t ps2[NB];
@@ -495,6 +615,7 @@ static inline void matmul_q4_soa_quad(
             if (r1 > 12288 && r0 < 16896)   run_slice(v_qs, v_d, ov, 4608, std::max(r0, 12288) - 12288, std::min(r1, 16896) - 12288);
             if (r1 > 16896)                 run_slice(g_qs, g_d, og, 1536, std::max(r0, 16896) - 16896, r1 - 16896);
         }, 64);
+        m0 += mc;
     }
 }
 
@@ -506,11 +627,26 @@ static inline void matmul_q4_soa(
     float* out, int rows, int cols, int M)
 {
     const int nb = cols >> 5;
-    for (int m0 = 0; m0 < M; m0 += 4) {
-        const int mc = std::min(4, M - m0);
+    for (int m0 = 0; m0 < M; ) {
+        const int rem = M - m0;
         const int8_t* qxm = qx + (size_t)m0 * (size_t)cols;
         const float*  sxm = sx + (size_t)m0 * (size_t)nb;
         float*        om  = out + (size_t)m0 * (size_t)rows;
+
+        if (rem >= 8 && nb <= 384) {
+            alignas(64) int8x16_t   px0[384 * 8], px1[384 * 8];
+            alignas(64) float32x4_t ps01[384], ps23[384], ps45[384], ps67[384];
+            uint8_t nz0[384], nz1[384], nz[384];
+            pack_q8_m34_x(qxm,                  sxm,                4, cols, px0, ps01, ps23, nz0);
+            pack_q8_m34_x(qxm + (size_t)4*cols, sxm + (size_t)4*nb, 4, cols, px1, ps45, ps67, nz1);
+            for (int b = 0; b < nb; ++b) nz[b] = nz0[b] | nz1[b];
+            pool.parallel_for(rows, [&](int r0, int r1, int) {
+                gemm_q4_soa_m8_packed_range(W_qs, W_d, px0, ps01, ps23, px1, ps45, ps67, nz, om, r0, r1, rows, cols);
+            }, 64);
+            m0 += 8;
+            continue;
+        }
+        const int mc = std::min(4, rem);
 
         if (mc == 1) {
             pool.parallel_for(rows, [&](int r0, int r1, int) {
@@ -541,6 +677,7 @@ static inline void matmul_q4_soa(
                 }, 64);
             }
         }
+        m0 += mc;
     }
 }
 
