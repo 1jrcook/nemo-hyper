@@ -472,4 +472,50 @@ static inline void matmul_q4_soa_quad(
     }
 }
 
+// General batched Q4_SOA GEMM for any cols <= 4096 (multiple of 32) and M >= 1!
+static inline void matmul_q4_soa(
+    ThreadPool& pool,
+    const uint8_t* W_qs, const uint16_t* W_d,
+    const int8_t* qx, const float* sx,
+    float* out, int rows, int cols, int M)
+{
+    const int nb = cols >> 5;
+    for (int m0 = 0; m0 < M; m0 += 4) {
+        const int mc = std::min(4, M - m0);
+        const int8_t* qxm = qx + (size_t)m0 * (size_t)cols;
+        const float*  sxm = sx + (size_t)m0 * (size_t)nb;
+        float*        om  = out + (size_t)m0 * (size_t)rows;
+
+        if (mc == 1) {
+            pool.parallel_for(rows, [&](int r0, int r1, int) {
+                gemv_q4_soa_range(W_qs, W_d, qxm, sxm, om, r0, r1, cols);
+            }, 64);
+        } else if (mc == 2 && nb <= 128) {
+            alignas(64) int8x16_t   px2[128 * 4];
+            alignas(64) float32x4_t ps2[128];
+            uint8_t nz[128];
+            pack_q8_m2_x(qxm, sxm, qxm + cols, sxm + nb, cols, px2, ps2, nz);
+            pool.parallel_for(rows, [&](int r0, int r1, int) {
+                gemm_q4_soa_m2_packed_range(W_qs, W_d, px2, ps2, nz, om, r0, r1, rows, cols);
+            }, 64);
+        } else if (nb <= 128) {
+            alignas(64) int8x16_t   px4[128 * 8];
+            alignas(64) float32x4_t ps01[128], ps23[128];
+            uint8_t nz[128];
+            pack_q8_m34_x(qxm, sxm, mc, cols, px4, ps01, ps23, nz);
+            const bool wt3 = (mc == 4);
+            pool.parallel_for(rows, [&](int r0, int r1, int) {
+                gemm_q4_soa_m34_packed_range(W_qs, W_d, px4, ps01, ps23, nz, om, r0, r1, rows, cols, wt3);
+            }, 64);
+        } else {
+            for (int lm = 0; lm < mc; ++lm) {
+                pool.parallel_for(rows, [&](int r0, int r1, int) {
+                    gemv_q4_soa_range(W_qs, W_d, qxm + (size_t)lm * cols, sxm + (size_t)lm * nb,
+                                      om + (size_t)lm * rows, r0, r1, cols);
+                }, 64);
+            }
+        }
+    }
+}
+
 } // namespace nch

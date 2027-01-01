@@ -253,16 +253,27 @@ int main(int argc, char** argv) {
                 eng.model.npu.matmul_qkv_f32(bmqa.attn_q.qs, sc.cur.data(), sc.mqa_q.data(), sc.mqa_k.data(), sc.mqa_v.data(), M);
             }) : 0.0;
             double cpu_sh = bench([&]() {
-                matmul_q8_soa(*eng.pool, bmoe.ffn_up_shexp.qs, bmoe.ffn_up_shexp.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.ffn_h.data(), 4096, 3072, M);
-                if (bmoe.ffn_down_shexp_col.qs) {
+                if (bmoe.ffn_up_shexp_q4.qs && bmoe.ffn_down_shexp_q4.qs) {
+                    matmul_q4_soa(*eng.pool, bmoe.ffn_up_shexp_q4.qs, bmoe.ffn_up_shexp_q4.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.ffn_h.data(), 4096, 3072, M);
                     for (int m = 0; m < M; ++m) {
                         float* hp = sc.ffn_h.data() + (size_t)m * 4096;
                         for (int i = 0; i < 4096; i += 4) vst1q_f32(hp + i, vclamp_relu_sqr_f32(vld1q_f32(hp + i)));
+                        rht128_rows_f32(hp, hp, 1, 4096);
+                        quantize_f32_to_q8(hp, sc.qx_4096.data() + (size_t)m * 4096, sc.sx_4096.data() + (size_t)m * 128, 4096);
                     }
-                    matmul_q8_col_sparse(*eng.pool, bmoe.ffn_down_shexp_col.qs, bmoe.ffn_down_shexp_col.d, sc.ffn_h.data(), sc.sh_out.data(), 3072, 4096, M);
+                    matmul_q4_soa(*eng.pool, bmoe.ffn_down_shexp_q4.qs, bmoe.ffn_down_shexp_q4.d, sc.qx_4096.data(), sc.sx_4096.data(), sc.sh_out.data(), 3072, 4096, M);
                 } else {
-                    for (int m = 0; m < M; ++m) clamp_relu_sqr_to_q8(sc.ffn_h.data() + (size_t)m * 4096, sc.qx_4096.data() + (size_t)m * 4096, sc.sx_4096.data() + (size_t)m * 128, 4096);
-                    matmul_q8_soa(*eng.pool, bmoe.ffn_down_shexp.qs, bmoe.ffn_down_shexp.d, sc.qx_4096.data(), sc.sx_4096.data(), sc.sh_out.data(), 3072, 4096, M);
+                    matmul_q8_soa(*eng.pool, bmoe.ffn_up_shexp.qs, bmoe.ffn_up_shexp.d, sc.qx_3072.data(), sc.sx_3072.data(), sc.ffn_h.data(), 4096, 3072, M);
+                    if (bmoe.ffn_down_shexp_col.qs) {
+                        for (int m = 0; m < M; ++m) {
+                            float* hp = sc.ffn_h.data() + (size_t)m * 4096;
+                            for (int i = 0; i < 4096; i += 4) vst1q_f32(hp + i, vclamp_relu_sqr_f32(vld1q_f32(hp + i)));
+                        }
+                        matmul_q8_col_sparse(*eng.pool, bmoe.ffn_down_shexp_col.qs, bmoe.ffn_down_shexp_col.d, sc.ffn_h.data(), sc.sh_out.data(), 3072, 4096, M);
+                    } else {
+                        for (int m = 0; m < M; ++m) clamp_relu_sqr_to_q8(sc.ffn_h.data() + (size_t)m * 4096, sc.qx_4096.data() + (size_t)m * 4096, sc.sx_4096.data() + (size_t)m * 128, 4096);
+                        matmul_q8_soa(*eng.pool, bmoe.ffn_down_shexp.qs, bmoe.ffn_down_shexp.d, sc.qx_4096.data(), sc.sx_4096.data(), sc.sh_out.data(), 3072, 4096, M);
+                    }
                 }
             });
             double npu_sh = (eng.model.use_npu && eng.model.npu.has_weight(bmoe.ffn_up_shexp.qs)) ? bench([&]() {
