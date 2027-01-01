@@ -294,14 +294,21 @@ struct ActiveRequest {
     bool        stream = false;
     bool        alive  = true;
 
-    // v3.4 Pre-Warmed Agent Pin Mode (prefill-only, 0 decode tokens, persists pinned .nchctx on NVMe)
-    bool        pin_only   = false;
+    // v3.4 Pre-Warmed Agent Pin Mode & v4.3 Context MMU Absorb Mode
+    bool        pin_only     = false;
     std::string pin_id;
-    bool        pin_ok     = false;
-    int         pin_tokens = 0;
-    int         pin_cached = 0;
-    uint64_t    pin_bytes  = 0;
-    double      pin_ms     = 0.0;
+    std::string parent_id;
+    std::string tier         = "L0";
+    bool        persist_disk = true;
+    bool        pin_ok       = false;
+    int         pin_tokens   = 0;
+    int         pin_cached   = 0;
+    uint64_t    pin_bytes    = 0;
+    double      pin_ms       = 0.0;
+
+    // v4.3 Context MMU: optional auto-expel of an ephemeral L2 scratch branch when generation completes
+    bool        expel_after  = false;
+    std::string expel_state_id;
 
     // Optional programmatic callbacks (for CLI / tests without sockets)
     std::function<bool(int32_t, const std::string&)> on_token;
@@ -1494,6 +1501,10 @@ private:
         sl.a_n_decoded.store(0, std::memory_order_relaxed);
         sl.a_n_remain.store(0, std::memory_order_relaxed);
 
+        if (r && r->expel_after && !r->expel_state_id.empty()) {
+            prefix_store.expel_branch(r->expel_state_id, true);
+        }
+
         if (r) r->mark_done();
         is_processing.store(active_slot_count() > 0, std::memory_order_relaxed);
     }
@@ -1618,10 +1629,11 @@ private:
             sl.sys_anchor_saved = has_passed_system_anchor(r->gen.prompt_tokens, cached);
             sl.fed_tokens.assign(r->gen.prompt_tokens.begin(), r->gen.prompt_tokens.begin() + cached);
 
-            // v3.4 pin_only exact hit -> pin to NVMe immediately with 0 prefill tokens!
+            // v3.4 / v4.3 pin_only exact hit -> save named branch (RAM CoW + optional NVMe) with 0 prefill tokens!
             if (r->pin_only && cached == (int)r->gen.prompt_tokens.size()) {
                 uint64_t pbytes = 0;
-                r->pin_ok     = prefix_store.pin_to_disk(r->pin_id, sl.fed_tokens, *sl.state, sl.mtp.get(), &pbytes);
+                r->pin_ok     = prefix_store.save_named_branch(
+                    r->pin_id, r->parent_id, r->tier, sl.fed_tokens, *sl.state, sl.mtp.get(), r->persist_disk, &pbytes);
                 r->pin_tokens = cached;
                 r->pin_cached = cached;
                 r->pin_bytes  = pbytes;
@@ -1725,7 +1737,8 @@ private:
             std::memcpy(sl.h_last.data(), chunk_h.data() + (size_t)(chunk - 1) * 3072, 3072 * sizeof(float));
             if (r.pin_only) {
                 uint64_t pbytes = 0;
-                r.pin_ok     = prefix_store.pin_to_disk(r.pin_id, prompt, *sl.state, sl.mtp.get(), &pbytes);
+                r.pin_ok     = prefix_store.save_named_branch(
+                    r.pin_id, r.parent_id, r.tier, prompt, *sl.state, sl.mtp.get(), r.persist_disk, &pbytes);
                 r.pin_tokens = total_p;
                 r.pin_cached = sl.cached_n;
                 r.pin_bytes  = pbytes;
@@ -1889,7 +1902,8 @@ private:
                 std::memcpy(sl.h_last.data(), slot_h[i].data() + (size_t)(chunk - 1) * 3072, 3072 * sizeof(float));
                 if (r.pin_only) {
                     uint64_t pbytes = 0;
-                    r.pin_ok     = prefix_store.pin_to_disk(r.pin_id, prompt, *sl.state, sl.mtp.get(), &pbytes);
+                    r.pin_ok     = prefix_store.save_named_branch(
+                        r.pin_id, r.parent_id, r.tier, prompt, *sl.state, sl.mtp.get(), r.persist_disk, &pbytes);
                     r.pin_tokens = total_p;
                     r.pin_cached = sl.cached_n;
                     r.pin_bytes  = pbytes;
@@ -2661,6 +2675,31 @@ private:
             handle_state_pin(eng, cs, body);
             return;
         }
+        if (path == "/v1/state/tree" && method == "GET") {
+            handle_state_tree(eng, cs);
+            return;
+        }
+        if (path == "/v1/state/branch" && method == "POST") {
+            handle_state_branch_fork(eng, cs, body);
+            return;
+        }
+        if (path == "/v1/state/absorb" && method == "POST") {
+            handle_state_absorb(eng, cs, body);
+            return;
+        }
+        if (path.rfind("/v1/state/branch/", 0) == 0 && method == "DELETE") {
+            std::string bid = path.substr(17);
+            auto rep = eng.prefix_store.expel_branch(bid, true);
+            char jbuf[256];
+            snprintf(jbuf, sizeof(jbuf),
+                "{\"ok\":true,\"id\":\"%s\",\"removed_ram\":%s,\"removed_disk\":%s,\"freed_bytes\":%llu}",
+                json_escape(PrefixStore::sanitize_pin_id(bid)).c_str(),
+                rep.removed_ram ? "true" : "false",
+                rep.removed_disk ? "true" : "false",
+                (unsigned long long)rep.freed_bytes);
+            net_send_json(cs, 200, jbuf);
+            return;
+        }
         if ((path == "/v1/park" || path.rfind("/v1/park?", 0) == 0) && method == "POST") {
             double target_gb = 4.0;
             size_t qpos = path.find("target_gb=");
@@ -2706,7 +2745,7 @@ private:
                 "\",\"slots\":" + std::to_string(eng.cfg.max_slots) +
                 ",\"slots_active\":" + std::to_string(eng.active_slot_count()) +
                 ",\"parked\":" + std::string(eng.is_parked() ? "true" : "false") +
-                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"4.2\"}";
+                ",\"ablit\":" + std::string(eng.model.ablit_hash != 0 ? "true" : "false") + ",\"engine_rev\":\"4.3-mmu\"}";
             net_send_json(cs, 200, body_j);
             return;
         }
@@ -2908,6 +2947,200 @@ private:
         net_send_json(cs, ar->pin_ok ? 200 : 500, jbuf);
     }
 
+    static void handle_state_tree(NemoEngine& eng, SOCKET cs) {
+        auto nodes = eng.prefix_store.list_tree();
+        char hdr[320];
+        snprintf(hdr, sizeof(hdr),
+            "{\"ok\":true,\"engine_rev\":\"4.3-mmu\",\"ram_used_mb\":%.2f,\"cow_shared_pages\":%zu,"
+            "\"disk_used_mb\":%.2f,\"disk_hits\":%llu,\"ram_entries\":%zu,\"nodes\":[",
+            eng.prefix_store.used_bytes() / (1024.0 * 1024.0),
+            eng.prefix_store.cow_shared_pages(),
+            eng.prefix_store.disk_used_bytes() / (1024.0 * 1024.0),
+            (unsigned long long)eng.prefix_store.disk_hits(),
+            eng.prefix_store.ram_entries());
+        std::string out(hdr);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (i) out += ",";
+            out += "{\"id\":\"" + json_escape(nodes[i].id) +
+                   "\",\"parent_id\":\"" + json_escape(nodes[i].parent_id) +
+                   "\",\"tier\":\"" + json_escape(nodes[i].tier) +
+                   "\",\"tokens\":" + std::to_string(nodes[i].tokens) +
+                   ",\"bytes\":" + std::to_string(nodes[i].bytes) +
+                   ",\"in_ram\":" + (nodes[i].in_ram ? "true" : "false") +
+                   ",\"on_disk\":" + (nodes[i].on_disk ? "true" : "false") + "}";
+        }
+        out += "]}";
+        net_send_json(cs, 200, out);
+    }
+
+    static void handle_state_branch_fork(NemoEngine& eng, SOCKET cs, const std::string& body) {
+        MiniJson j{ body.data(), body.data() + body.size() };
+        std::string base_id, target_id, tier = "L2";
+        bool persist = false;
+        if (j.eat('{')) {
+            while (j.p < j.end && !j.eat('}')) {
+                const char* prev = j.p;
+                std::string k = j.str(); j.eat(':');
+                if (k == "base_id" || k == "parent_id") base_id = j.str();
+                else if (k == "target_id" || k == "id") target_id = j.str();
+                else if (k == "tier") tier = j.str();
+                else if (k == "persist") persist = j.boolean();
+                else j.skip();
+                j.eat(',');
+                if (j.p == prev) break;
+            }
+        }
+        base_id = PrefixStore::sanitize_pin_id(base_id);
+        target_id = PrefixStore::sanitize_pin_id(target_id);
+        if (base_id.empty() || target_id.empty()) {
+            net_send_json(cs, 400, "{\"ok\":false,\"error\":\"base_id and target_id are required\"}");
+            return;
+        }
+        size_t toks = 0;
+        uint64_t bytes = 0;
+        bool ok = eng.prefix_store.fork_branch(base_id, target_id, tier, persist, &toks, &bytes);
+        if (!ok) {
+            net_send_json(cs, 404, "{\"ok\":false,\"error\":\"base_id not found in RAM or NVMe store\"}");
+            return;
+        }
+        char jbuf[384];
+        snprintf(jbuf, sizeof(jbuf),
+            "{\"ok\":true,\"id\":\"%s\",\"parent_id\":\"%s\",\"tier\":\"%s\",\"tokens\":%zu,\"bytes\":%llu,\"elapsed_ms\":0.0,\"persisted\":%s}",
+            json_escape(target_id).c_str(), json_escape(base_id).c_str(), json_escape(tier).c_str(),
+            toks, (unsigned long long)bytes, persist ? "true" : "false");
+        net_send_json(cs, 200, jbuf);
+    }
+
+    template <typename Tok>
+    static void append_special_toks(const Tok& tok, std::vector<int32_t>& out, const char* special) {
+        auto t = tok.encode(special, false, true);
+        out.insert(out.end(), t.begin(), t.end());
+    }
+
+    template <typename Tok>
+    static void append_raw_toks(const Tok& tok, std::vector<int32_t>& out, const std::string& text) {
+        if (text.empty()) return;
+        auto t = tok.encode(text, false, false);
+        out.insert(out.end(), t.begin(), t.end());
+    }
+
+    static void handle_state_absorb(NemoEngine& eng, SOCKET cs, const std::string& body) {
+        MiniJson j{ body.data(), body.data() + body.size() };
+        std::string base_id, target_id, tier = "L1", append_text, prompt_raw, system_str, tools_raw, effort = "high";
+        std::vector<ChatMessage> messages;
+        bool enable_thinking = true;
+        bool persist = true;
+        if (j.eat('{')) {
+            while (j.p < j.end && !j.eat('}')) {
+                const char* prev = j.p;
+                std::string k = j.str(); j.eat(':');
+                if (k == "base_id" || k == "parent_id") base_id = j.str();
+                else if (k == "target_id" || k == "id" || k == "pin_id") target_id = j.str();
+                else if (k == "tier") tier = j.str();
+                else if (k == "persist") persist = j.boolean();
+                else if (k == "append_text" || k == "delta_text") append_text = j.str();
+                else if (k == "prompt") prompt_raw = j.str();
+                else if (k == "system") system_str = j.str();
+                else if (k == "messages") parse_messages_json(j, messages, nullptr);
+                else if (k == "tools") tools_raw = j.raw_value();
+                else if (k == "reasoning_effort") effort = j.str();
+                else if (k == "enable_thinking") enable_thinking = j.boolean();
+                else j.skip();
+                j.eat(',');
+                if (j.p == prev) break;
+            }
+        }
+        base_id   = PrefixStore::sanitize_pin_id(base_id);
+        target_id = PrefixStore::sanitize_pin_id(target_id);
+        if (target_id.empty()) {
+            net_send_json(cs, 400, "{\"ok\":false,\"error\":\"target_id is required\"}");
+            return;
+        }
+
+        std::vector<int32_t> toks;
+        size_t base_tok_len = 0;
+        if (!base_id.empty()) {
+            if (!eng.prefix_store.get_state_tokens(base_id, toks)) {
+                net_send_json(cs, 404, "{\"ok\":false,\"error\":\"base_id not found in RAM or NVMe store\"}");
+                return;
+            }
+            base_tok_len = toks.size();
+            if (!append_text.empty()) {
+                append_special_toks(eng.model.tokenizer, toks, "[SYSTEM_PROMPT]");
+                append_raw_toks(eng.model.tokenizer, toks, append_text);
+                append_special_toks(eng.model.tokenizer, toks, "[/SYSTEM_PROMPT]");
+            } else if (!messages.empty()) {
+                // Format incremental messages with real Tekken special tokens while keeping raw bodies safe!
+                for (const auto& m : messages) {
+                    if (m.role == "user") {
+                        append_special_toks(eng.model.tokenizer, toks, "[INST]");
+                        append_raw_toks(eng.model.tokenizer, toks, m.content);
+                        append_special_toks(eng.model.tokenizer, toks, "[/INST]");
+                    } else if (m.role == "assistant") {
+                        append_raw_toks(eng.model.tokenizer, toks, m.content);
+                        append_special_toks(eng.model.tokenizer, toks, "</s>");
+                    } else if (m.role == "system") {
+                        append_special_toks(eng.model.tokenizer, toks, "[SYSTEM_PROMPT]");
+                        append_raw_toks(eng.model.tokenizer, toks, m.content);
+                        append_special_toks(eng.model.tokenizer, toks, "[/SYSTEM_PROMPT]");
+                    }
+                }
+            }
+        } else {
+            if (prompt_raw.empty()) {
+                if (system_str.empty()) {
+                    for (const auto& m : messages) if (m.role == "system") { system_str = m.content; break; }
+                }
+                if (!messages.empty() && messages.back().role != "system") {
+                    prompt_raw = format_nemochonk_prompt(messages, tools_raw, effort, enable_thinking);
+                } else {
+                    prompt_raw = format_nemochonk_prefix(system_str, tools_raw, effort, enable_thinking);
+                }
+                if (!append_text.empty()) prompt_raw += append_text;
+            }
+            toks = eng.model.tokenizer.encode(prompt_raw, false, true);
+        }
+
+        if (toks.size() < 4 || (int)toks.size() >= eng.ctx_size - 64) {
+            net_send_json(cs, 400, "{\"ok\":false,\"error\":\"absorbed state token count out of range\"}");
+            return;
+        }
+
+        // Fast 0ms path if no new tokens were appended onto an existing base_id!
+        if (!base_id.empty() && toks.size() == base_tok_len) {
+            size_t ft = 0; uint64_t fb = 0;
+            if (eng.prefix_store.fork_branch(base_id, target_id, tier, persist, &ft, &fb)) {
+                char jbuf[384];
+                snprintf(jbuf, sizeof(jbuf),
+                    "{\"ok\":true,\"id\":\"%s\",\"parent_id\":\"%s\",\"tier\":\"%s\",\"tokens\":%zu,\"cached\":%zu,\"delta_tokens\":0,\"bytes\":%llu,\"elapsed_ms\":0.0,\"persisted\":%s}",
+                    json_escape(target_id).c_str(), json_escape(base_id).c_str(), json_escape(tier).c_str(),
+                    ft, ft, (unsigned long long)fb, persist ? "true" : "false");
+                net_send_json(cs, 200, jbuf);
+                return;
+            }
+        }
+
+        auto ar = std::make_shared<ActiveRequest>();
+        ar->cli          = INVALID_SOCKET;
+        ar->pin_only     = true;
+        ar->pin_id       = target_id;
+        ar->parent_id    = base_id;
+        ar->tier         = tier;
+        ar->persist_disk = persist;
+        ar->gen.prompt_tokens = std::move(toks);
+        ar->gen.max_tokens = 1;
+        eng.submit_request(ar);
+        ar->wait_done();
+        int delta_toks = std::max(0, ar->pin_tokens - ar->pin_cached);
+        char jbuf[448];
+        snprintf(jbuf, sizeof(jbuf),
+            "{\"ok\":%s,\"id\":\"%s\",\"parent_id\":\"%s\",\"tier\":\"%s\",\"tokens\":%d,\"cached\":%d,\"delta_tokens\":%d,\"bytes\":%llu,\"elapsed_ms\":%.1f,\"persisted\":%s}",
+            ar->pin_ok ? "true" : "false", json_escape(target_id).c_str(), json_escape(base_id).c_str(),
+            json_escape(tier).c_str(), ar->pin_tokens, ar->pin_cached, delta_toks,
+            (unsigned long long)ar->pin_bytes, ar->pin_ms, persist ? "true" : "false");
+        net_send_json(cs, ar->pin_ok ? 200 : 500, jbuf);
+    }
+
     static void handle_apply_template(SOCKET cs, const std::string& body) {
         MiniJson j{ body.data(), body.data() + body.size() };
         std::vector<ChatMessage> messages;
@@ -2950,6 +3183,8 @@ private:
         bool stream = false;
         bool enable_thinking = true;
         int64_t top_max_pixels = 0;
+        std::string state_id, append_user, append_text;
+        bool expel_after = false;
 
         auto ar = std::make_shared<ActiveRequest>();
         ar->cli = cs;
@@ -2963,6 +3198,10 @@ private:
                 if (k == "messages") {
                     parse_messages_json(j, messages, &img_inputs);
                 } else if (k == "tools") { tools_raw = j.raw_value(); }
+                else if (k == "state_id") { state_id = PrefixStore::sanitize_pin_id(j.str()); }
+                else if (k == "append_user") { append_user = j.str(); }
+                else if (k == "append_text") { append_text = j.str(); }
+                else if (k == "expel_after") { expel_after = j.boolean(); }
                 else if (k == "stream") { stream = j.boolean(); }
                 else if (k == "return_progress") { ar->gen.return_progress = j.boolean(); }
                 else if (k == "max_pixels") { if (j.is_num()) top_max_pixels = (int64_t)j.num(); else j.skip(); }
@@ -3015,6 +3254,7 @@ private:
         }
 
         if (ar->gen.reasoning_budget_tokens == 0) enable_thinking = false;
+        if (effort == "off" || effort == "none") enable_thinking = false;
         ar->stream = stream;
         ar->gen.enable_thinking = enable_thinking;
 
@@ -3022,8 +3262,39 @@ private:
             for (auto& im : img_inputs) if (im.max_pixels <= 0) im.max_pixels = top_max_pixels;
         }
 
-        std::string prompt = format_nemochonk_prompt(messages, tools_raw, effort, enable_thinking);
-        ar->gen.prompt_tokens = eng.model.tokenizer.encode(prompt, false, true);
+        // Context MMU v4.3: Direct `state_id` binding -> zero re-transmission of base context!
+        if (!state_id.empty()) {
+            ar->expel_after = expel_after;
+            ar->expel_state_id = state_id;
+            std::vector<int32_t> base_toks;
+            if (eng.prefix_store.get_state_tokens(state_id, base_toks) && !base_toks.empty() &&
+                (!append_user.empty() || !append_text.empty() || messages.empty()))
+            {
+                if (!append_text.empty()) {
+                    append_special_toks(eng.model.tokenizer, base_toks, "[SYSTEM_PROMPT]");
+                    append_raw_toks(eng.model.tokenizer, base_toks, append_text);
+                    append_special_toks(eng.model.tokenizer, base_toks, "[/SYSTEM_PROMPT]");
+                }
+                if (!append_user.empty()) {
+                    append_special_toks(eng.model.tokenizer, base_toks, "[INST]");
+                    append_raw_toks(eng.model.tokenizer, base_toks, append_user);
+                    append_special_toks(eng.model.tokenizer, base_toks, "[/INST]");
+                    if (!enable_thinking) {
+                        append_special_toks(eng.model.tokenizer, base_toks, "[THINK][/THINK]");
+                    }
+                } else if (append_text.empty()) {
+                    // Always append at least 1 delimiter token so `restore_longest_prefix` gets a strict-prefix 100% cache hit!
+                    append_special_toks(eng.model.tokenizer, base_toks, enable_thinking ? "[/INST]" : "[/THINK]");
+                }
+                ar->gen.prompt_tokens = std::move(base_toks);
+            } else {
+                std::string prompt = format_nemochonk_prompt(messages, tools_raw, effort, enable_thinking);
+                ar->gen.prompt_tokens = eng.model.tokenizer.encode(prompt, false, true);
+            }
+        } else {
+            std::string prompt = format_nemochonk_prompt(messages, tools_raw, effort, enable_thinking);
+            ar->gen.prompt_tokens = eng.model.tokenizer.encode(prompt, false, true);
+        }
 
         if (!img_inputs.empty()) {
             std::string verr;

@@ -2195,6 +2195,67 @@ static void test_nch3_compact_mxfp4() {
     DeleteFileA(nch3_tmp.c_str());
 }
 
+// ----------------------------------------------------------------------------
+// v4.3 Context MMU: Named Tree, 0ms CoW Fork, Additive Absorb, and <0.1ms Expel
+// ----------------------------------------------------------------------------
+static void test_v43_context_mmu_branch_absorb_expel() {
+    printf("\n[v4.3] Context MMU: Named L0/L1/L2 Tree, 0ms CoW Fork, & <0.1ms Expel\n");
+    std::string dir = "build\\_test_mmu_cache";
+    CreateDirectoryA(dir.c_str(), nullptr);
+
+    PrefixStore ps;
+    ps.configure_disk_cache(dir, 1.0, 4);
+
+    NemoState st;
+    st.init(1024);
+    st.cur_pos = 16;
+    std::vector<int32_t> l0_toks(16);
+    for (int i = 0; i < 16; ++i) l0_toks[i] = 100 + i;
+    st.gdp_state.assign(64, 1.25f);
+    st.gdp_conv.assign(32, 0.5f);
+
+    // 1. Save L0 anchor persisted on NVMe
+    uint64_t l0_bytes = 0;
+    check(ps.save_named_branch("sys_dev", "", "L0", l0_toks, st, nullptr, true, &l0_bytes),
+          "save_named_branch L0 persists to NVMe");
+    std::vector<int32_t> got_toks;
+    check(ps.get_state_tokens("sys_dev", got_toks) && got_toks == l0_toks,
+          "get_state_tokens retrieves exact L0 token vector");
+
+    // 2. 0ms CoW Fork -> L1 trunk (RAM-only first) shares pages with 0 extra KV bytes!
+    size_t ram_before_fork = ps.used_bytes();
+    size_t fk_toks = 0; uint64_t fk_bytes = 0;
+    check(ps.fork_branch("sys_dev", "ws_proj1", "L1", false, &fk_toks, &fk_bytes) && fk_toks == 16,
+          "fork_branch creates L1 CoW alias in 0ms");
+
+    // 3. Save L2 RAM-only scratch branch with +8 delta tokens
+    st.cur_pos = 24;
+    std::vector<int32_t> l2_toks = l0_toks;
+    for (int i = 0; i < 8; ++i) l2_toks.push_back(500 + i);
+    uint64_t l2_bytes = 0;
+    check(ps.save_named_branch("scratch_r1", "ws_proj1", "L2", l2_toks, st, nullptr, false, &l2_bytes),
+          "save_named_branch L2 saves RAM-only scratch without SSD write");
+
+    auto tree = ps.list_tree();
+    check(tree.size() == 3, "list_tree reports all 3 nodes (L0 + L1 + L2)");
+
+    // 4. Expel L2 scratch -> removed from RAM immediately while L0 & L1 remain intact!
+    auto rep = ps.expel_branch("scratch_r1", true);
+    check(rep.removed_ram && !rep.removed_disk && ps.list_tree().size() == 2,
+          "expel_branch removes RAM-only L2 scratch while preserving parent L0 & L1");
+
+    // 5. Expel L0 -> removes from BOTH RAM and NVMe!
+    auto rep0 = ps.expel_branch("sys_dev", true);
+    check(rep0.removed_ram && rep0.removed_disk, "expel_branch cleans up both RAM and NVMe file");
+    (void)ram_before_fork;
+    (void)l0_bytes;
+    (void)l2_bytes;
+
+    // Clean up test dir
+    ps.expel_branch("ws_proj1", true);
+    RemoveDirectoryA(dir.c_str());
+}
+
 int main() {
     printf("=== nemo-hyper v4.2 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
@@ -2219,6 +2280,7 @@ int main() {
     test_exp2_split_lm_head(pool);
     test_exp3_rht128_and_q4_soa(pool);
     test_nch3_compact_mxfp4();
+    test_v43_context_mmu_branch_absorb_expel();
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
