@@ -126,6 +126,7 @@ int main(int argc, char** argv) {
         else if (a == "--run-in") run_in = next();
         else if (a == "--ram-budget-gb") ram_budget_gb = std::atof(next().c_str());
         else if (a == "--npu") enable_npu = true;
+        else if (a == "--no-npu") enable_npu = false;
         else if (a == "--cpu-only") { enable_npu = false; scfg.enable_gpu = false; }
         else if (a == "--gpu") scfg.enable_gpu = true;
         else if (a == "--no-gpu") scfg.enable_gpu = false;

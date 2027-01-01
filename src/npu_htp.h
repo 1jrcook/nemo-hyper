@@ -163,15 +163,39 @@ public:
             fprintf(stderr, "[npu-htp] Missing ggml-hexagon exports\n");
             return false;
         }
-        ggml_backend_reg_t reg = fn_hex_reg_();
+        ggml_backend_reg_t reg = nullptr;
+        try {
+            reg = fn_hex_reg_();
+        } catch (const std::exception& e) {
+            fallback_reason = std::string("HTP0 registry failed: ") + e.what();
+            fprintf(stderr, "[npu-htp] %s -> gracefully falling back to Adreno GPU + Oryon CPU!\n", fallback_reason.c_str());
+            return false;
+        } catch (...) {
+            fallback_reason = "HTP0 registry threw exception";
+            fprintf(stderr, "[npu-htp] %s -> gracefully falling back to Adreno GPU + Oryon CPU!\n", fallback_reason.c_str());
+            return false;
+        }
         if (!reg || fn_reg_dcnt_(reg) == 0) {
             fprintf(stderr, "[npu-htp] No Hexagon HTP device found\n");
             return false;
         }
         dev_  = fn_reg_dget_(reg, 0);
-        be_   = fn_dev_init_(dev_, nullptr);
+        try {
+            be_ = fn_dev_init_(dev_, nullptr);
+        } catch (const std::exception& e) {
+            be_ = nullptr;
+            fallback_reason = std::string("HTP0 session unavailable (") + e.what() + ")";
+            fprintf(stderr, "[npu-htp] %s -> gracefully falling back to Adreno GPU + Oryon CPU!\n", fallback_reason.c_str());
+            return false;
+        } catch (...) {
+            be_ = nullptr;
+            fallback_reason = "HTP0 session open failed (CDSP driver unavailable)";
+            fprintf(stderr, "[npu-htp] %s -> gracefully falling back to Adreno GPU + Oryon CPU!\n", fallback_reason.c_str());
+            return false;
+        }
         if (!be_) {
-            fprintf(stderr, "[npu-htp] ggml_backend_dev_init failed -> falling back to CPU\n");
+            fallback_reason = "ggml_backend_dev_init returned null";
+            fprintf(stderr, "[npu-htp] ggml_backend_dev_init failed -> gracefully falling back to Adreno GPU + Oryon CPU!\n");
             return false;
         }
         buft_ = fn_dev_buft_(dev_);
@@ -197,7 +221,11 @@ public:
             fn_be_free_(be_);
             be_ = nullptr;
             Sleep(350);
-            be_ = fn_dev_init_(dev_, nullptr);
+            try {
+                be_ = fn_dev_init_(dev_, nullptr);
+            } catch (...) {
+                be_ = nullptr;
+            }
             if (!be_ || !probe_htp_type(8 /*GGML_TYPE_Q8_0*/)) {
                 if (be_) { fn_be_free_(be_); be_ = nullptr; }
                 fallback_reason = "HTP0 VTCM held by another process";
