@@ -1415,6 +1415,11 @@ static inline void gemv_mxfp4_soa_range(
 
     int r = r0;
     for (; r + 3 < r1; r += 4) {
+        if (apply_clamp_relu_sqr && r + 11 < r1) {
+            const uint8_t* pq = W_qs + (int64_t)(r + 8) * row_q;
+            for (int off = 0; off < 4 * row_q; off += 64) __builtin_prefetch(pq + off, 0, 0);
+            __builtin_prefetch(W_sc + (int64_t)(r + 8) * nb, 0, 0);
+        }
         const uint8_t* q0 = W_qs + (int64_t)(r + 0) * row_q;
         const uint8_t* q1 = W_qs + (int64_t)(r + 1) * row_q;
         const uint8_t* q2 = W_qs + (int64_t)(r + 2) * row_q;
@@ -1817,6 +1822,11 @@ static inline void gemm_mxfp4_soa_m4_i8mm_range(
 
     int r = r0;
     for (; r + 3 < r1; r += 4) {
+        if (use_prepack && r + 11 < r1) {
+            const uint8_t* pq = W_qs + (int64_t)(r + 8) * row_q;
+            for (int off = 0; off < 4 * row_q; off += 64) __builtin_prefetch(pq + off, 0, 0);
+            __builtin_prefetch(W_sc + (int64_t)(r + 8) * nb, 0, 0);
+        }
         const uint8_t* q0 = W_qs + (int64_t)(r + 0) * row_q;
         const uint8_t* q1 = W_qs + (int64_t)(r + 1) * row_q;
         const uint8_t* q2 = W_qs + (int64_t)(r + 2) * row_q;

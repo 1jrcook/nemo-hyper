@@ -1894,7 +1894,7 @@ public:
                     return plan.exp_tok_count[u_start + a] > plan.exp_tok_count[u_start + b];
                 });
             }
-            const int sl_shift   = (cnt_clamped == 1) ? 4 : ((cnt_clamped == 2) ? 3 : 2);
+            const int sl_shift   = (cnt_clamped == 1) ? 4 : ((cnt_clamped <= 3) ? 3 : 2);
             const int n_slices   = 1 << sl_shift; // 16, 8, or 4
             const int slice_h    = 4096 >> sl_shift; // 256, 512, or 1024
             const int total_jobs = cnt_clamped * n_slices;
