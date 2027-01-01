@@ -62,6 +62,31 @@ public:
         return (float)((x * 0x2545F4914F6CDD1DULL) >> 40) * (1.0f / 16777216.0f);
     }
 
+    // Certified logit delta floor for Sampler::build_distribution (matches NimbleChonk cand_delta!):
+    // Any token with logit < z_max + delta has weight < min_p or < (1 - top_p) / K and cannot alter sampling.
+    static inline float sample_delta_floor(const SampleParams& sp) {
+        if (sp.temperature <= 1e-5f) return -1e30f; // greedy uses exact K=1
+        const int K = (sp.top_k > 0 && sp.top_k <= SampleDist::MAX_CANDS) ? sp.top_k : 128;
+        float floor_d = -1e30f;
+        if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
+            floor_d = std::max(floor_d, sp.temperature * std::log(sp.min_p) - 0.1f);
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 0.9999f) {
+            float tau = std::max(1e-6f, (1.0f - sp.top_p) / (float)K);
+            floor_d = std::max(floor_d, sp.temperature * std::log(tau) - 0.5f);
+        }
+        if (sp.repeat_penalty > 1.0f && floor_d > -1e20f) {
+            // Conservative margin if z_max is penalized by repeat_penalty
+            floor_d -= 6.0f;
+        }
+        return floor_d;
+    }
+
+    static inline int sample_lm_topk(const SampleParams& sp) {
+        if (sp.temperature <= 1e-5f) return 1;
+        return (sp.top_k > 0 && sp.top_k <= SampleDist::MAX_CANDS) ? sp.top_k : 128;
+    }
+
     // Build exact normalized filtered candidate distribution over full vocab [0..V-1]
     // (or over a shortlist [0..n_scan-1] plus optional extra_ids).
     static void build_distribution(

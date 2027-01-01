@@ -264,7 +264,11 @@ int main(int argc, char** argv) {
                 eng.model.npu.wait_async();
             }) : 0.0;
             double cpu_lm = (M <= 4) ? bench([&]() {
-                matmul_q8_soa(*eng.pool, eng.model.output.qs, eng.model.output.d, sc.qx_3072.data(), sc.sx_3072.data(), lm_out.data(), 17384, 3072, M);
+                if (eng.model.split_lm.ready) {
+                    eng.model.split_lm.eval_certified(*eng.pool, sc.qx_3072.data(), sc.sx_3072.data(), lm_out.data(), 17384, M, 1);
+                } else {
+                    matmul_q8_soa(*eng.pool, eng.model.output.qs, eng.model.output.d, sc.qx_3072.data(), sc.sx_3072.data(), lm_out.data(), 17384, 3072, M);
+                }
             }) : 0.0;
 
             printf("M=%3d | GDP_Quad: CPU=%5.2f NPU=%5.2f (%.2fx) | MQA_NPU=%5.2f | SharedExp: CPU=%5.2f NPU=%5.2f | LM17K=%4.2f ms\n",
@@ -292,6 +296,7 @@ int main(int argc, char** argv) {
 
         eng.model.prof.enabled = profile;
         eng.model.prof.reset();
+        eng.model.split_lm.stat_calls = eng.model.split_lm.stat_rows_eval = eng.model.split_lm.stat_surv_total = 0;
         eng.model.store.mutable_stats().reset_counters();
         auto t0 = std::chrono::steady_clock::now();
         for (int off = 0; off < bench_macro_diverse_n; off += 64) {
@@ -406,6 +411,7 @@ int main(int argc, char** argv) {
 
         eng.model.prof.enabled = true;
         eng.model.prof.reset();
+        eng.model.split_lm.stat_calls = eng.model.split_lm.stat_rows_eval = eng.model.split_lm.stat_surv_total = 0;
         eng.model.store.mutable_stats().reset_counters();
         auto td0 = std::chrono::steady_clock::now();
         const int steps = 8;
@@ -422,6 +428,7 @@ int main(int argc, char** argv) {
                eng.model.store.active_slots(), eng.model.store.num_slots());
 
         eng.model.prof.reset();
+        eng.model.split_lm.stat_calls = eng.model.split_lm.stat_rows_eval = eng.model.split_lm.stat_surv_total = 0;
         auto td4 = std::chrono::steady_clock::now();
         for (int s = 0; s < 4; ++s) {
             eng.model.forward_batch(*eng.pool, st, eng.scratch, tok4, 4, logits.data(), 4);
@@ -464,7 +471,7 @@ int main(int argc, char** argv) {
             int c = std::min(64, verify_macro_n - off);
             bool last = (off + c == verify_macro_n);
             eng.model.forward_batch(*eng.pool, st_ref, eng.scratch, toks.data() + off, c,
-                                    last ? l_ref.data() : nullptr, last ? 1 : 0, nullptr, false, true, nullptr);
+                                    last ? l_ref.data() : nullptr, last ? 1 : 0, nullptr, false, true, nullptr, -1);
         }
         double ref_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         auto s_ref = eng.model.store.stats();
@@ -474,12 +481,13 @@ int main(int argc, char** argv) {
             int c = std::min(64, verify_macro_n - off);
             bool last = (off + c == verify_macro_n);
             eng.model.forward_batch(*eng.pool, st_ref2, eng.scratch, toks.data() + off, c,
-                                    last ? l_ref2.data() : nullptr, last ? 1 : 0, nullptr, false, true, nullptr);
+                                    last ? l_ref2.data() : nullptr, last ? 1 : 0, nullptr, false, true, nullptr, -1);
         }
 
         eng.model.store.mutable_stats().reset_counters();
         auto t1 = std::chrono::steady_clock::now();
-        eng.model.forward_prefill_macro(*eng.pool, st_mac, eng.scratch, toks.data(), verify_macro_n, l_mac.data());
+        eng.model.forward_prefill_macro(*eng.pool, st_mac, eng.scratch, toks.data(), verify_macro_n, l_mac.data(),
+                                        nullptr, nullptr, nullptr, -1);
         eng.model.store.release_macro_buffers();
         double mac_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         auto s_mac = eng.model.store.stats();
@@ -560,7 +568,7 @@ int main(int argc, char** argv) {
         eng.state.reset();
         const VisEmbLookup* vis = req.vis_lookup.by_id.empty() ? nullptr : &req.vis_lookup;
         eng.model.forward_batch(*eng.pool, eng.state, eng.scratch, req.prompt_tokens.data(), (int)req.prompt_tokens.size(),
-                                logits.data(), 1, nullptr, false, true, vis);
+                                logits.data(), 1, nullptr, false, true, vis, dump_logits);
         std::vector<std::pair<float, int32_t>> top;
         top.reserve(V);
         for (int v = 0; v < V; ++v) top.push_back({ logits[v], v });
@@ -598,6 +606,7 @@ int main(int argc, char** argv) {
         }
         if (total_runs > 1) printf("\n=== RUN %d / %d ===\n", run + 1, total_runs);
         eng.model.prof.reset();
+        eng.model.split_lm.stat_calls = eng.model.split_lm.stat_rows_eval = eng.model.split_lm.stat_surv_total = 0;
         if (run == 0) printf("--- OUTPUT ---\n");
         GenMetrics gm = eng.generate(req, [&](int32_t, const std::string& piece) -> bool {
             if (run == 0) { fwrite(piece.data(), 1, piece.size(), stdout); fflush(stdout); }
@@ -629,6 +638,13 @@ int main(int argc, char** argv) {
                    p.gdp_proj_ms, p.gdp_rec_ms, p.gdp_wo_ms, p.mqa_proj_ms, p.mqa_attn_ms, dsa_prune, p.mqa_wo_ms);
             printf("         : dense_ffn=%.1f shared=%.1f router=%.1f (pf_issue=%.1f) routed_moe=%.1f npu_wait=%.1f lm_head=%.1f\n",
                    p.dense_ffn_ms, p.shared_exp_ms, p.router_ms - p.prefetch_ms, p.prefetch_ms, p.routed_exp_ms, p.npu_wait_ms, p.lm_head_ms);
+            if (eng.model.split_lm.ready && eng.model.split_lm.stat_calls > 0) {
+                printf("         : head2_avg_surv=%.1f / %.0f (%.3f%%, calls=%llu)\n",
+                       (double)eng.model.split_lm.stat_surv_total / eng.model.split_lm.stat_calls,
+                       (double)eng.model.split_lm.stat_rows_eval / eng.model.split_lm.stat_calls,
+                       100.0 * (double)eng.model.split_lm.stat_surv_total / std::max<uint64_t>(1, eng.model.split_lm.stat_rows_eval),
+                       (unsigned long long)eng.model.split_lm.stat_calls);
+            }
             printf("         : mtp_draft=%.1f (mtp_lmhead=%.1f) mtp_commit=%.1f rollback=%.1f | spec_obs=[%llu,%llu,%llu,%llu] ms=[%.0f,%.0f,%.0f,%.0f]\n",
                    p.mtp_draft_ms, p.mtp_lmhead_ms, p.mtp_commit_ms, p.rollback_ms,
                    (unsigned long long)eng.spec_ctrl.step_obs[0], (unsigned long long)eng.spec_ctrl.step_obs[1],

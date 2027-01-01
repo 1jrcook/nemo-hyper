@@ -825,6 +825,13 @@ public:
             bool is_last_chunk = (rem_start + chunk == total_p);
             chunk_h.resize((size_t)chunk * 3072);
 
+            const int lm_tk = Sampler::sample_lm_topk(req.sample);
+            const float lm_df = Sampler::sample_delta_floor(req.sample);
+            const int32_t* p_fids = nullptr; int p_fn = 0;
+            if (req.sample.repeat_penalty != 1.0f && !prompt.empty()) {
+                int st = std::max(0, (int)prompt.size() - req.sample.repeat_last_n);
+                p_fids = prompt.data() + st; p_fn = (int)prompt.size() - st;
+            }
             if (run_macro) {
                 used_macro = true;
                 model.forward_prefill_macro(*pool, state, scratch,
@@ -836,14 +843,15 @@ public:
                                                     int approx = rem_start + (chunk * bid) / std::max(1, nb);
                                                     on_prompt_progress(std::min(approx, total_p), total_p);
                                                 }
-                                            });
+                                            }, lm_tk, p_fids, p_fn, req.sample.repeat_penalty, lm_df);
             } else {
                 bool cache_prefill = (chunk <= 8) || (model.store.active_slots() >= 4096);
                 model.forward_batch(*pool, state, scratch,
                                     prompt.data() + rem_start, chunk,
                                     is_last_chunk ? logits.data() : nullptr,
                                     is_last_chunk ? 1 : 0,
-                                    chunk_h.data(), false, cache_prefill, vis);
+                                    chunk_h.data(), false, cache_prefill, vis,
+                                    lm_tk, p_fids, p_fn, req.sample.repeat_penalty, lm_df);
                 if (state.cur_pos >= 16384 && (state.cur_pos & 16383) < chunk) {
                     handle_memory_pressure(2.0);
                 }
@@ -947,8 +955,16 @@ public:
                 if (mtp.ready && spec_ctrl.mode != SpecMode::None && mtp.committed_pos <= mtp_prev_pos) {
                     mtp.commit_kv(*pool, model, scratch, h_last.data(), next_tok, mtp_prev_pos, vis);
                 }
+                const int32_t* fids = nullptr; int fn = 0;
+                if (req.sample.repeat_penalty != 1.0f && !ctx_tokens.empty()) {
+                    int st = std::max(0, (int)ctx_tokens.size() - req.sample.repeat_last_n);
+                    fids = ctx_tokens.data() + st; fn = (int)ctx_tokens.size() - st;
+                }
+                const int d_tk = Sampler::sample_lm_topk(req.sample);
+                const float d_df = Sampler::sample_delta_floor(req.sample);
                 model.forward_batch(*pool, state, scratch, &next_tok, 1,
-                                    logits.data(), 1, h_last.data(), false, true, vis);
+                                    logits.data(), 1, h_last.data(), false, true, vis,
+                                    d_tk, fids, fn, req.sample.repeat_penalty, d_df);
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
                 double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
                 spec_ctrl.record_outcome(SpecSource::None, 0, 0, ms, ssd_d, model.store.empty_slot_estimate() == 0);
@@ -989,8 +1005,16 @@ public:
 
                 if (K <= 0) {
                     // Confidence gate rejected uncertain depth-0 draft -> fast M=1 trunk pass (zero rollback!)
+                    const int32_t* fids = nullptr; int fn = 0;
+                    if (req.sample.repeat_penalty != 1.0f && !ctx_tokens.empty()) {
+                        int st = std::max(0, (int)ctx_tokens.size() - req.sample.repeat_last_n);
+                        fids = ctx_tokens.data() + st; fn = (int)ctx_tokens.size() - st;
+                    }
+                    const int d_tk = Sampler::sample_lm_topk(req.sample);
+                    const float d_df = Sampler::sample_delta_floor(req.sample);
                     model.forward_batch(*pool, state, scratch, &next_tok, 1,
-                                        logits.data(), 1, h_last.data(), false, true, vis);
+                                        logits.data(), 1, h_last.data(), false, true, vis,
+                                        d_tk, fids, fn, req.sample.repeat_penalty, d_df);
                     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
                     double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
                     spec_ctrl.record_outcome(SpecSource::None, 0, 0, ms, ssd_d, model.store.empty_slot_estimate() == 0);
@@ -999,8 +1023,19 @@ public:
                     alive = emit_token(next_tok);
                 } else {
                     const int M = 1 + K;
+                    std::vector<int32_t> f_ext;
+                    const int32_t* fids = nullptr; int fn = 0;
+                    if (req.sample.repeat_penalty != 1.0f) {
+                        int st = std::max(0, (int)ctx_tokens.size() - req.sample.repeat_last_n);
+                        f_ext.assign(ctx_tokens.begin() + st, ctx_tokens.end());
+                        for (int k = 0; k < K; ++k) f_ext.push_back(batch_toks[1 + k]);
+                        fids = f_ext.data(); fn = (int)f_ext.size();
+                    }
+                    const int d_tk = Sampler::sample_lm_topk(req.sample);
+                    const float d_df = Sampler::sample_delta_floor(req.sample);
                     model.forward_batch(*pool, state, scratch, batch_toks, M,
-                                        logits.data(), M, h_batch.data(), true, true, vis);
+                                        logits.data(), M, h_batch.data(), true, true, vis,
+                                        d_tk, fids, fn, req.sample.repeat_penalty, d_df);
 
                     int n_accepted = 0;
                     int32_t bonus_tok = -1;
@@ -1916,8 +1951,16 @@ private:
                     sl.mtp->commit_kv(*pool, model, scratch, sl.h_last.data(), sl.next_tok, trunk_pos - 1, vis);
                 }
                 sl.ensure_logits(1, V);
+                const int32_t* fids = nullptr; int fn = 0;
+                if (r.gen.sample.repeat_penalty != 1.0f && !sl.ctx_tokens.empty()) {
+                    int st = std::max(0, (int)sl.ctx_tokens.size() - r.gen.sample.repeat_last_n);
+                    fids = sl.ctx_tokens.data() + st; fn = (int)sl.ctx_tokens.size() - st;
+                }
+                const int d_tk = Sampler::sample_lm_topk(r.gen.sample);
+                const float d_df = Sampler::sample_delta_floor(r.gen.sample);
                 model.forward_batch(*pool, *sl.state, scratch, &sl.next_tok, 1,
-                                    sl.logits.data(), 1, sl.h_last.data(), false, true, vis);
+                                    sl.logits.data(), 1, sl.h_last.data(), false, true, vis,
+                                    d_tk, fids, fn, r.gen.sample.repeat_penalty, d_df);
                 sl.fed_tokens.push_back(sl.next_tok);
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
                 double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
@@ -1962,8 +2005,16 @@ private:
                 if (K <= 0) {
                     // Confidence gate rejected uncertain depth-0 draft -> fast M=1 trunk pass (zero rollback!)
                     sl.ensure_logits(1, V);
+                    const int32_t* fids = nullptr; int fn = 0;
+                    if (r.gen.sample.repeat_penalty != 1.0f && !sl.ctx_tokens.empty()) {
+                        int st = std::max(0, (int)sl.ctx_tokens.size() - r.gen.sample.repeat_last_n);
+                        fids = sl.ctx_tokens.data() + st; fn = (int)sl.ctx_tokens.size() - st;
+                    }
+                    const int d_tk = Sampler::sample_lm_topk(r.gen.sample);
+                    const float d_df = Sampler::sample_delta_floor(r.gen.sample);
                     model.forward_batch(*pool, *sl.state, scratch, &sl.next_tok, 1,
-                                        sl.logits.data(), 1, sl.h_last.data(), false, true, vis);
+                                        sl.logits.data(), 1, sl.h_last.data(), false, true, vis,
+                                        d_tk, fids, fn, r.gen.sample.repeat_penalty, d_df);
                     sl.fed_tokens.push_back(sl.next_tok);
                     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
                     double ssd_d = model.store.stats().ssd_wait_ms - ssd_b;
@@ -1976,8 +2027,19 @@ private:
                 } else {
                     const int M = 1 + K;
                     sl.ensure_logits(M, V);
+                    std::vector<int32_t> f_ext;
+                    const int32_t* fids = nullptr; int fn = 0;
+                    if (r.gen.sample.repeat_penalty != 1.0f) {
+                        int st = std::max(0, (int)sl.ctx_tokens.size() - r.gen.sample.repeat_last_n);
+                        f_ext.assign(sl.ctx_tokens.begin() + st, sl.ctx_tokens.end());
+                        for (int k = 0; k < K; ++k) f_ext.push_back(batch_toks[1 + k]);
+                        fids = f_ext.data(); fn = (int)f_ext.size();
+                    }
+                    const int d_tk = Sampler::sample_lm_topk(r.gen.sample);
+                    const float d_df = Sampler::sample_delta_floor(r.gen.sample);
                     model.forward_batch(*pool, *sl.state, scratch, batch_toks, M,
-                                        sl.logits.data(), M, sl.h_batch.data(), true, true, vis);
+                                        sl.logits.data(), M, sl.h_batch.data(), true, true, vis,
+                                        d_tk, fids, fn, r.gen.sample.repeat_penalty, d_df);
 
                     int n_acc = 0;
                     int32_t bonus_tok = -1;
@@ -2078,6 +2140,14 @@ private:
             breqs[b].out_h              = (K > 0) ? sl.h_batch.data() : sl.h_last.data();
             breqs[b].save_spec_rollback = (K > 0);
             breqs[b].vis                = vis;
+            breqs[b].lm_top_k           = Sampler::sample_lm_topk(r.gen.sample);
+            breqs[b].lm_delta_floor     = Sampler::sample_delta_floor(r.gen.sample);
+            breqs[b].lm_repeat_penalty  = r.gen.sample.repeat_penalty;
+            if (r.gen.sample.repeat_penalty != 1.0f && !sl.ctx_tokens.empty()) {
+                int st = std::max(0, (int)sl.ctx_tokens.size() - r.gen.sample.repeat_last_n);
+                breqs[b].lm_force_ids = sl.ctx_tokens.data() + st;
+                breqs[b].lm_force_n   = (int)sl.ctx_tokens.size() - st;
+            }
         }
 
         // ONE shared trunk + HTP0 + MoE + LM-head pass across ALL B active streams!

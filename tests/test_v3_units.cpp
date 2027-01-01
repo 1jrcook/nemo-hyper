@@ -518,7 +518,9 @@ static void test_wy_gdp_chunk_p3() {
 // ----------------------------------------------------------------------------
 static void test_prefix_disk_bandit_and_elastic() {
     printf("\n[7] NVMe .nchctx Disk Cache, Semantic Anchors, Bandit, & Elastic ExpertStore\n");
-    std::string tmp_dir = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\test_nchctx_v3";
+    char tb[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tb);
+    std::string tmp_dir = std::string(tb) + "nemo_hyper_test_nchctx_v3";
+    CreateDirectoryA(tmp_dir.c_str(), nullptr);
     std::mt19937 rng(888);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
@@ -899,7 +901,9 @@ static void test_v32_batched_dsa_and_prefix_supersede(ThreadPool& pool) {
     check(total_exact == 4 * TOPK, "v3.2 Batched 4-Token DSA 8192/8192 BIT-EXACT match across page boundary");
 
     // PrefixStore v3.2: same-conversation superseding + 8K disk stride + evict_to_bytes
-    std::string tmp_dir = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\test_v32_pfx";
+    char tb9[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tb9);
+    std::string tmp_dir = std::string(tb9) + "nemo_hyper_test_v32_pfx";
+    CreateDirectoryA(tmp_dir.c_str(), nullptr);
     PrefixStore ps;
     ps.configure_disk_cache(tmp_dir, 1.0, 9000);
     ps.disk_stride_tok = 2000;
@@ -1159,7 +1163,9 @@ static void test_v33_multi_slot_shared_macro_prefill(ThreadPool& pool) {
 // ----------------------------------------------------------------------------
 static void test_v34_warm_pin_and_hibernate() {
     printf("\n[11] v3.4 Pinned Pre-Warmed Agent Snapshots, Hibernate, & Prefix Parity\n");
-    std::string tmp_dir = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\test_nchctx_v34";
+    char tb[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tb);
+    std::string tmp_dir = std::string(tb) + "nemo_hyper_test_nchctx_v34";
+    CreateDirectoryA(tmp_dir.c_str(), nullptr);
     // Clean any old files from previous runs
     WIN32_FIND_DATAA fd{};
     HANDLE hf = FindFirstFileA((tmp_dir + "\\*.nchctx").c_str(), &fd);
@@ -1254,7 +1260,8 @@ static void test_ablit_sidecar() {
     std::string hdr = "{\"__metadata__\":{\"basis\":\"test\"},\"B.8\":{\"dtype\":\"F32\",\"shape\":[64,3],\"data_offsets\":[0,"
         + std::to_string(b_bytes) + "]},\"s.8\":{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":["
         + std::to_string(b_bytes) + "," + std::to_string(b_bytes + s_bytes) + "]}}";
-    std::string tmp_path = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch\\test_ablit_unit.safetensors";
+    char tb12[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tb12);
+    std::string tmp_path = std::string(tb12) + "nemo_hyper_test_ablit_unit.safetensors";
     {
         std::ofstream f(tmp_path, std::ios::binary);
         uint64_t hlen = hdr.size();
@@ -1466,7 +1473,9 @@ static void test_v38_18gb_breakthroughs() {
     check(sc.conf_cal_ >= cal_before, "v3.8 online confidence calibration adapts upward on accepted drafts");
 
     // 2. Proportional 3x MTP ranking + Strict S3-FIFO (no ch>=6 cold-miss promotion!)
-    std::string tmp_dir = "C:\\Users\\Jeremiah\\.gemini\\antigravity\\brain\\307f03a4-c3df-4acd-a30b-183b901ac7f0\\scratch";
+    char tb15[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tb15);
+    std::string tmp_dir = std::string(tb15) + "nemo_hyper_test_v38";
+    CreateDirectoryA(tmp_dir.c_str(), nullptr);
     std::string nch_tmp = tmp_dir + "\\test_v38_cache.nch";
     std::string heat_tmp = tmp_dir + "\\test_v38_heat.bin";
     NchHeader hdr{};
@@ -1715,6 +1724,102 @@ static void test_v40_kernels() {
     }
 }
 
+// ----------------------------------------------------------------------------
+// 17. Exp 2: Certified 4+4 Split-Plane LM Head (ARM64 NEON + I8MM, 100% Bit-Exact)
+// ----------------------------------------------------------------------------
+static void test_exp2_split_lm_head(ThreadPool& pool) {
+    printf("\n[17] Exp 2: Certified 4+4 Split-Plane LM Head (M=1,2,3,4 & top_k=1,5,40 + repeat_penalty)\n");
+    constexpr int V = 8192, D = 3072, NB = D / 32;
+    std::mt19937 rng(2027);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    std::vector<int8_t>   W_qs((size_t)V * D);
+    std::vector<uint16_t> W_d((size_t)V * NB);
+    for (int r = 0; r < V; ++r) {
+        for (int b = 0; b < NB; ++b) {
+            float sc = 0.008f + 0.004f * (float)((r + b) % 5);
+            W_d[(size_t)r * NB + b] = f32_to_fp16(sc);
+            for (int j = 0; j < 32; ++j) {
+                int q = std::clamp((int)std::nearbyintf(nd(rng) * 38.0f), -128, 127);
+                W_qs[(size_t)r * D + b * 32 + j] = (int8_t)q;
+            }
+        }
+    }
+
+    SplitLmHead head;
+    check(head.build(pool, W_qs.data(), W_d.data(), V, D), "Exp2 SplitLmHead build [8192x3072]");
+
+    // Build 4 realistic hidden states with strong peaks + mixed targets
+    std::vector<int8_t> qx(4 * D);
+    std::vector<float>  sx(4 * NB);
+    int peak_rows[4] = { 17, 4099, 7777, 1024 };
+    for (int m = 0; m < 4; ++m) {
+        std::vector<float> xf(D);
+        for (int c = 0; c < D; ++c) xf[c] = nd(rng) * 0.4f;
+        int pr = peak_rows[m];
+        for (int b = 0; b < NB; ++b) {
+            float sc = fp16_to_f32(W_d[(size_t)pr * NB + b]);
+            for (int j = 0; j < 32; ++j) xf[b * 32 + j] += 0.25f * sc * W_qs[(size_t)pr * D + b * 32 + j];
+        }
+        quantize_f32_to_q8(xf.data(), qx.data() + m * D, sx.data() + m * NB, D);
+    }
+
+    // Reference exact logits from gemv_q8_soa_range
+    std::vector<float> ref(4 * V, 0.0f);
+    for (int m = 0; m < 4; ++m) {
+        gemv_q8_soa_range(W_qs.data(), W_d.data(), qx.data() + m * D, sx.data() + m * NB, ref.data() + m * V, 0, V, D);
+    }
+
+    // 1. Full exact pass must be 0.0 ULP bit-identical!
+    std::vector<float> full(4 * V, 0.0f);
+    head.eval_exact_full(pool, qx.data(), sx.data(), full.data(), V, 4);
+    float max_full_err = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) max_full_err = std::max(max_full_err, std::fabs(ref[i] - full[i]));
+    printf("    Full exact reconstruction vs gemv_q8_soa_range: max_err=%.2e\n", max_full_err);
+    check(max_full_err == 0.0f, "Exp2 eval_exact_full is 100% 0-ULP bit-identical to Q8_SOA");
+
+    // 2. Certified two-pass across M=1,2,3,4 and K=1,5,40: top-K IDs & exact floats MUST match 100%!
+    bool all_topk_exact = true;
+    for (int M : {1, 2, 3, 4}) {
+        for (int K : {1, 5, 40}) {
+            std::vector<float> got((size_t)M * V, 0.0f);
+            head.eval_certified(pool, qx.data(), sx.data(), got.data(), V, M, K);
+            for (int m = 0; m < M; ++m) {
+                std::vector<std::pair<float, int>> r_top(V), g_top(V);
+                for (int r = 0; r < V; ++r) {
+                    r_top[r] = { ref[(size_t)m * V + r], r };
+                    g_top[r] = { got[(size_t)m * V + r], r };
+                }
+                auto cmp = [](const auto& a, const auto& b) { return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second); };
+                std::partial_sort(r_top.begin(), r_top.begin() + K, r_top.end(), cmp);
+                std::partial_sort(g_top.begin(), g_top.begin() + K, g_top.end(), cmp);
+                for (int k = 0; k < K; ++k) {
+                    if (r_top[k].second != g_top[k].second || r_top[k].first != g_top[k].first) {
+                        all_topk_exact = false;
+                    }
+                }
+            }
+        }
+    }
+    check(all_topk_exact, "Exp2 certified two-pass top-K IDs & exact floats 100% bit-identical across M=1..4, K=1,5,40");
+
+    // 3. Repeat-penalty greedy edge case: penalizing the peak token must still find the exact runner-up!
+    std::vector<int32_t> recent = { peak_rows[0] };
+    SampleParams sp{};
+    sp.temperature = 0.0f;
+    sp.repeat_penalty = 2.0f;
+    sp.repeat_last_n = 64;
+    std::vector<float> got_rp(V, 0.0f);
+    head.eval_certified(pool, qx.data(), sx.data(), got_rp.data(), V, 1, 1, recent.data(), (int)recent.size(), sp.repeat_penalty);
+    int32_t ref_tok = Sampler::argmax_penalized_subset(ref.data(), V, V, sp, recent);
+    int32_t got_tok = Sampler::argmax_penalized_subset(got_rp.data(), V, V, sp, recent);
+    check(ref_tok == got_tok && got_rp[got_tok] == ref[ref_tok],
+          "Exp2 certified two-pass with repeat_penalty=2.0 on peak token finds bit-exact runner-up");
+    printf("    SplitLmHead avg survivors: %.1f / %d (%.2f%%)\n",
+           (double)head.stat_surv_total / std::max<uint64_t>(1, head.stat_calls), V,
+           100.0 * (double)head.stat_surv_total / std::max<uint64_t>(1, head.stat_rows_eval));
+}
+
 int main() {
     printf("=== nemo-hyper v4.0 Unit & 256K Stress Test Suite ===\n");
     ThreadPool pool(16);
@@ -1736,6 +1841,7 @@ int main() {
     test_v371_prefill_chunk_cap_and_npu_tile();
     test_v38_18gb_breakthroughs();
     test_v40_kernels();
+    test_exp2_split_lm_head(pool);
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
